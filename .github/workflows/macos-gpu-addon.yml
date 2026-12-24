@@ -93,7 +93,7 @@ jobs:
             --mesa-src .work/mesa-src
             --mesa-build .work/mesa-compiler-macos27
             --out build/tb710fu-native-metal-v2
-            --work .work/native-metal-v2-work
+            --work /tmp/native-metal-v2-work
             --budget-bytes "${GPU_ADDON_BUDGET}"
           )
           if [ "${{ inputs.publish }}" = "true" ]; then
