@@ -535,25 +535,35 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     return true;
 }
 
+static void teardownDpLocked(bool releaseAuxSwitch) {
+    DpScanout::stop();
+    if (gDp.mapped) {
+        wr(kP0 + kRegTpgMainCtrl, 0u);
+        wr(kP0 + kRegTimingEngineEn, 0u);
+        wr(kP0 + kRegBistEnable, 0u);
+        wr(kLink + kRegMainlinkCtrl, 0u);
+    }
+    DpPhy::powerOff();
+    if (releaseAuxSwitch) {
+        (void)WcdUsbss::setDpAux(false, false);
+    }
+    gDp.stage = 0;
+    gDp.lastErr = 0;
+    gDp.edidValid = false;
+    gDp.bistActive = false;
+    gDp.scanoutActive = false;
+    gDp.trainedRateMbps = 0;
+    gDp.trainedLanes = 0;
+}
+
 static void runBringupLocked() {
-    const bool dpPlugged = (gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
-    if (!dpPlugged) {
-        if (gDp.stage > 0) {
-            DpScanout::stop();
-            if (gDp.mapped) {
-                wr(kP0 + kRegTpgMainCtrl, 0u);
-                wr(kP0 + kRegTimingEngineEn, 0u);
-                wr(kP0 + kRegBistEnable, 0u);
-                wr(kLink + kRegMainlinkCtrl, 0u);
-            }
-            DpPhy::powerOff();
-            gDp.stage = 0;
-            gDp.lastErr = 0;
-            gDp.edidValid = false;
-            gDp.bistActive = false;
-            gDp.scanoutActive = false;
-            gDp.trainedRateMbps = 0;
-            gDp.trainedLanes = 0;
+    /* Type-C-to-HDMI dock converters often keep PD HPD=0 until SBU1/SBU2 AUX switches
+     * in WCD9395 are closed and DP AUX biases the adapter. Start AUX whenever Alt-Mode
+     * enters DP (svid == 0xff01 && muxCtrl != 0), even while hpdState == 0. */
+    const bool dpAltActive = (gDp.svid == 0xff01u && gDp.muxCtrl != 0u);
+    if (!dpAltActive) {
+        if (gDp.stage != 0 || DpPhy::gPhy.auxReady) {
+            teardownDpLocked(true);
             printf("TB710FU DP: disconnected\n");
         }
         return;
@@ -572,6 +582,9 @@ static void runBringupLocked() {
     /* Pin assignment C(3)/E(5) = 4 lanes DP-only; D(4)/F(6) = 2 lanes USB3+DP */
     const bool dpOnly4Lane = (gDp.muxCtrl == 2u) || (gDp.pinAssignment == 3u) || (gDp.pinAssignment == 5u);
 
+    /* Route SBU1/SBU2 through WCD9395 to SM8650 DP_AUXP/DP_AUXM before AUX transactions */
+    (void)WcdUsbss::setDpAux(true, reverse);
+
     if (!DpPhy::initAux(reverse, dpOnly4Lane)) {
         gDp.stage = -2;
         gDp.lastErr = -19;
@@ -585,10 +598,32 @@ static void runBringupLocked() {
     gDp.stage = 1;
 
     if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) < 0) {
-        gDp.stage = -3;
-        gDp.lastErr = -60;
-        printf("TB710FU DP: DPCD read failed (hw=0x%08x)\n", gDp.hwVersion);
-        return;
+        /* Try opposite SBU polarity in case dock/cable flips SBU1/SBU2 relative to CC */
+        (void)WcdUsbss::setDpAux(true, !reverse);
+        auxResetAndEnable();
+        if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) < 0) {
+            (void)WcdUsbss::setDpAux(true, reverse);
+            gDp.stage = -3;
+            gDp.lastErr = -60;
+            return;
+        }
+    }
+
+    /* Set sink power state D0 (DPCD 0x00600 = 0x01) before checking downstream HDMI sink */
+    const uint8_t pwrD0 = 0x01u;
+    (void)auxDpcdWrite(0x00600u, &pwrD0, 1u);
+    IODelay(2000);
+
+    /* If hpdState == 0 on a multiport dock, check DPCD 0x00200 SINK_COUNT so we wait cleanly
+     * when the dock is plugged in without an HDMI monitor attached yet. */
+    uint8_t sinkCount = 0u;
+    if (gDp.hpdState == 0u && auxDpcdRead(0x00200u, &sinkCount, 1u) >= 0) {
+        const uint8_t count = static_cast<uint8_t>((sinkCount & 0x3fu) | ((sinkCount >> 1) & 0x40u));
+        if (count == 0u) {
+            gDp.stage = 2;
+            gDp.lastErr = -61; /* Dock DP converter alive, waiting for HDMI monitor HPD/sink */
+            return;
+        }
     }
     gDp.stage = 2;
 
@@ -643,20 +678,59 @@ static void runBringupLocked() {
 }
 
 static void dpWorker(void *, wait_result_t) {
+    uint32_t pollTicks = 0u;
     for (;;) {
         IOLockLock(gDp.lock);
         while (!gDp.workPending) {
-            IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
+            const bool dpAltActive = (gDp.svid == 0xff01u && gDp.muxCtrl != 0u);
+            if (!dpAltActive && !gDp.scanoutActive) {
+                IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
+                pollTicks = 0u;
+            } else {
+                /* 16 ms tick when scanning out live frames; 500 ms poll while waiting for HDMI sink */
+                const uint32_t waitMs = gDp.scanoutActive ? 16u : 500u;
+                uint64_t deadline = 0ULL;
+                clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+                IOLockSleepDeadline(gDp.lock, &gDp.workPending, deadline, THREAD_UNINT);
+                break;
+            }
         }
+        const bool explicitWork = gDp.workPending;
         gDp.workPending = false;
         const bool retrain = gDp.retrainReq;
         gDp.retrainReq = false;
-        if (retrain || gDp.stage < 4 || gDp.hpdState == 0u) {
+        const bool dpAltActive = (gDp.svid == 0xff01u && gDp.muxCtrl != 0u);
+
+        if (!dpAltActive) {
+            if (gDp.stage != 0 || DpPhy::gPhy.auxReady) {
+                runBringupLocked();
+            }
+        } else if (retrain || (explicitWork && gDp.stage < 4)) {
             runBringupLocked();
-        } else if (gDp.stage >= 4 &&
-                   (gDp.bistWanted != gDp.bistActive ||
-                    (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive))) {
-            (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
+        } else if (gDp.stage < 4) {
+            /* Background poll for HDMI hotplug behind docks that keep PD HPD=0 */
+            runBringupLocked();
+        } else {
+            if (gDp.scanoutActive) {
+                DpScanout::syncLiveSurface();
+            }
+            if (explicitWork &&
+                (gDp.bistWanted != gDp.bistActive ||
+                 (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive))) {
+                (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
+            }
+            /* Every ~2s (125 * 16ms), verify downstream HDMI sink is still connected */
+            if (++pollTicks >= 125u) {
+                pollTicks = 0u;
+                uint8_t sinkCnt = 0u;
+                if (gDp.hpdState == 0u && auxDpcdRead(0x00200u, &sinkCnt, 1u) >= 0) {
+                    const uint8_t cnt = static_cast<uint8_t>((sinkCnt & 0x3fu) | ((sinkCnt >> 1) & 0x40u));
+                    if (cnt == 0u) {
+                        printf("TB710FU DP: downstream HDMI sink unplugged\n");
+                        teardownDpLocked(false);
+                    }
+                }
+            }
         }
         IOLockUnlock(gDp.lock);
     }

@@ -86,6 +86,7 @@ struct State {
     uint32_t fbH;
     uint32_t fbStride;
     uint64_t fbPhys;
+    uint32_t liveIova;
     uint32_t outW;
     uint32_t outH;
     uint32_t srcFmt;
@@ -96,6 +97,51 @@ static State gScanout = {};
 
 static inline uint32_t rd(uint32_t off) { return gScanout.dpu.va[off / 4u]; }
 static inline void wr(uint32_t off, uint32_t v) { gScanout.dpu.va[off / 4u] = v; barrier(); }
+
+/* Validated against Tb710fuDpuTables.inc: mdss_mdp SMMU maps compositor slots
+ * [0x10000000, 0x18000000) and splash reservation [0xd5100000, 0xd7c00000). */
+static inline bool validMdpIova(uint32_t iova) {
+    return (iova >= 0x10000000u && iova < 0x18000000u) ||
+           (iova >= 0xd5100000u && iova < 0xd7c00000u);
+}
+
+static uint32_t currentInternalSurface(uint32_t *outStride, uint32_t *outFmt, uint32_t *outUnpack) {
+    uint32_t addr = rd(kSsppVig0 + kSsppSrc0Addr);
+    uint32_t pipe = kSsppVig0;
+    if (!validMdpIova(addr)) {
+        addr = rd(kSsppDma0 + kSsppSrc0Addr);
+        pipe = kSsppDma0;
+    }
+    if (!validMdpIova(addr)) return 0u;
+    /* Only mirror linear scanout pipes on DMA2 (OP_MODE bit 0 = BWC_DEC_EN must be 0) */
+    if ((rd(pipe + kSsppSrcOpMode) & 1u) != 0u) return 0u;
+    if (outStride) *outStride = rd(pipe + kSsppSrcYstride0);
+    if (outFmt) *outFmt = rd(pipe + kSsppSrcFormat);
+    if (outUnpack) *outUnpack = rd(pipe + kSsppUnpackPat);
+    return addr;
+}
+
+static void syncLiveSurface() {
+    if (!gScanout.mapped || !gScanout.active) return;
+    uint32_t stride = 0u, fmt = 0u, unpack = 0u;
+    const uint32_t iova = currentInternalSurface(&stride, &fmt, &unpack);
+    if (!validMdpIova(iova) || iova == gScanout.liveIova) return;
+    if (stride >= gScanout.fbW * 4u && stride != gScanout.fbStride) {
+        wr(kSsppDma2 + kSsppSrcYstride0, stride);
+        gScanout.fbStride = stride;
+    }
+    if (fmt != 0u && fmt != gScanout.srcFmt) {
+        wr(kSsppDma2 + kSsppSrcFormat, fmt);
+        gScanout.srcFmt = fmt;
+    }
+    if (unpack != 0u && unpack != gScanout.unpackPat) {
+        wr(kSsppDma2 + kSsppUnpackPat, unpack);
+        gScanout.unpackPat = unpack;
+    }
+    wr(kSsppDma2 + kSsppSrc0Addr, iova);
+    wr(kCtl2 + kCtlFlush, (1u << 13)); /* Flush SSPP_DMA2 on next INTF_0 VSYNC */
+    gScanout.liveIova = iova;
+}
 
 static bool ensureMapped() {
     if (gScanout.mapped) return true;
@@ -142,19 +188,26 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
 
     const uint32_t fbW = (uint32_t)video.v_width;
     const uint32_t fbH = (uint32_t)video.v_height;
-    const uint32_t fbStride = (uint32_t)video.v_rowBytes;
+    uint32_t fbStride = (uint32_t)video.v_rowBytes;
     const uint64_t fbPhys = (uint64_t)video.v_baseAddr;
 
     /* Stop any previous INTF_0 timing before reprogramming */
     wr(kIntf0 + kIntfTimingEn, 0u);
     IODelay(1000);
 
-    /* Inherit exact pixel format & unpack pattern from active internal pipe if valid */
-    uint32_t srcFmt = rd(kSsppVig0 + kSsppSrcFormat);
-    uint32_t unpackPat = rd(kSsppVig0 + kSsppUnpackPat);
-    if (srcFmt == 0u) {
-        srcFmt = rd(kSsppDma0 + kSsppSrcFormat);
-        unpackPat = rd(kSsppDma0 + kSsppUnpackPat);
+    /* Inherit live compositor IOVA, stride, pixel format & unpack pattern if active */
+    uint32_t liveStride = 0u, srcFmt = 0u, unpackPat = 0u;
+    uint32_t startIova = currentInternalSurface(&liveStride, &srcFmt, &unpackPat);
+    if (!validMdpIova(startIova)) {
+        startIova = (uint32_t)(fbPhys & 0xffffffffULL);
+        srcFmt = rd(kSsppVig0 + kSsppSrcFormat);
+        unpackPat = rd(kSsppVig0 + kSsppUnpackPat);
+        if (srcFmt == 0u) {
+            srcFmt = rd(kSsppDma0 + kSsppSrcFormat);
+            unpackPat = rd(kSsppDma0 + kSsppUnpackPat);
+        }
+    } else if (liveStride >= fbW * 4u) {
+        fbStride = liveStride;
     }
     if (srcFmt == 0u) {
         srcFmt = 0x000237ffu;   /* BGRA8888 linear fallback */
@@ -175,7 +228,7 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kSsppDma2 + kSsppSrcXy, (srcY << 16) | srcX);
     wr(kSsppDma2 + kSsppOutSize, (copyH << 16) | copyW);
     wr(kSsppDma2 + kSsppOutXy, (outY << 16) | outX);
-    wr(kSsppDma2 + kSsppSrc0Addr, (uint32_t)(fbPhys & 0xffffffffULL));
+    wr(kSsppDma2 + kSsppSrc0Addr, startIova);
     wr(kSsppDma2 + kSsppSrcYstride0, fbStride);
     wr(kSsppDma2 + kSsppSrcFormat, srcFmt);
     wr(kSsppDma2 + kSsppUnpackPat, unpackPat);
@@ -237,13 +290,14 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     gScanout.fbH = fbH;
     gScanout.fbStride = fbStride;
     gScanout.fbPhys = fbPhys;
+    gScanout.liveIova = startIova;
     gScanout.outW = hActive;
     gScanout.outH = vActive;
     gScanout.srcFmt = srcFmt;
     gScanout.unpackPat = unpackPat;
 
-    printf("TB710FU DP Scanout: INTF_0 active %ux%u <- fb %ux%u (pa=0x%llx fmt=0x%08x)\n",
-           hActive, vActive, fbW, fbH, (unsigned long long)fbPhys, srcFmt);
+    printf("TB710FU DP Scanout: INTF_0 active %ux%u <- fb %ux%u (iova=0x%08x splash=0x%llx fmt=0x%08x)\n",
+           hActive, vActive, fbW, fbH, startIova, (unsigned long long)fbPhys, srcFmt);
     return true;
 }
 

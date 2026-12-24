@@ -1,0 +1,384 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * TB710FU (SM8650Q-AB) WCD9395 Type-C USB2 D+/D- & DisplayPort AUX SBU1/SBU2 matrix switch driver.
+ *
+ * Hardware provenance (sm8650.dtsi + sm8650-lenovo-tb710fu.dts + factory wcd_usbss_i2c.ko):
+ *   - Bus: qupv3_id_0 / i2c3 (0x00a8c000, SE3), GPIO44 SDA (0x0f12c000) / GPIO45 SCL (0x0f12d000).
+ *   - Slave: wcd939x_i2c@e (7-bit I2C address 0x0e, paged via register 0x00 = reg >> 8).
+ *   - Supply: pm_humu_l15 1.8V (enabled at boot by CdcBoardPower.h).
+ *   - Because QUP1 SE I2C engines on TB710FU have GENI_IF_DISABLE=0x1, transactions use
+ *     open-drain TLMM GPIO bit-bang I2C (~100 kHz) and restore the original TLMM pin configs.
+ */
+#pragma once
+
+namespace WcdUsbss {
+
+constexpr uint64_t kTlmmGpio44Base = 0x0f12c000ULL; /* 0x0000 = GPIO44 SDA, 0x1000 = GPIO45 SCL */
+constexpr uint32_t kTlmmSpanBytes  = 0x2000u;
+constexpr uint8_t  kI2cAddr7       = 0x0eu;
+
+/* TLMM open-drain constants (SM8650: +0x0 CFG, +0x4 IN_OUT) */
+constexpr uint32_t kTlmmOeBit         = (1u << 9);
+constexpr uint32_t kTlmmPullUp        = 3u;
+constexpr uint32_t kTlmmOpenDrainHigh = kTlmmPullUp; /* func=0, OE=0, internal pull-up */
+constexpr uint32_t kTlmmDriveLow      = kTlmmOeBit;  /* func=0, OE=1, drive 0 */
+
+/* WCD939x USBSS paged registers (page = reg >> 8 written to reg 0x00) */
+constexpr uint16_t kRegPmpOut1       = 0x002u;
+constexpr uint16_t kRegRcoMisc2      = 0x01fu;
+constexpr uint16_t kRegDpDnMisc1     = 0x020u;
+constexpr uint16_t kRegDpEn          = 0x022u;
+constexpr uint16_t kRegMg1Bias       = 0x025u;
+constexpr uint16_t kRegMg1Misc       = 0x027u;
+constexpr uint16_t kRegMg2Bias       = 0x029u;
+constexpr uint16_t kRegMg2Misc       = 0x02bu;
+constexpr uint16_t kRegPmpMisc1      = 0x02cu;
+constexpr uint16_t kRegDispAuxpThr   = 0x080u;
+constexpr uint16_t kRegDispAuxpCtl   = 0x081u;
+constexpr uint16_t kRegCpldoCtl2     = 0x0a1u;
+
+constexpr uint16_t kRegSwSettingsEn  = 0x403u;
+constexpr uint16_t kRegSwSelect0     = 0x404u;
+constexpr uint16_t kRegSwSelect1     = 0x405u;
+constexpr uint16_t kRegSwStatus1     = 0x407u;
+constexpr uint16_t kRegFuncEnable    = 0x413u;
+constexpr uint16_t kRegEqualizer1    = 0x415u;
+constexpr uint16_t kRegUsbSsCntl     = 0x419u;
+
+struct State {
+    IOLock *lock;
+    bool inited;
+    bool probed;
+    bool present;
+    uint8_t curPage;
+    bool pageValid;
+};
+
+static State gWcd = {};
+
+struct GpioSession {
+    MmioRegion pins;
+    uint32_t savedCfg[2];
+    uint32_t savedOut[2];
+    bool active;
+};
+
+static inline uint32_t pinRd(const GpioSession &s, uint32_t off) {
+    return s.pins.va[off / 4u];
+}
+
+static inline void pinWr(const GpioSession &s, uint32_t off, uint32_t val) {
+    s.pins.va[off / 4u] = val;
+    barrier();
+}
+
+static inline void sdaLow(const GpioSession &s) {
+    pinWr(s, 0x0004u, 0u);
+    pinWr(s, 0x0000u, kTlmmDriveLow);
+}
+
+static inline void sdaHigh(const GpioSession &s) {
+    pinWr(s, 0x0000u, kTlmmOpenDrainHigh);
+}
+
+static inline bool sdaIn(const GpioSession &s) {
+    return (pinRd(s, 0x0004u) & 1u) != 0u;
+}
+
+static inline void sclLow(const GpioSession &s) {
+    pinWr(s, 0x1004u, 0u);
+    pinWr(s, 0x1000u, kTlmmDriveLow);
+}
+
+static inline bool sclHigh(const GpioSession &s) {
+    pinWr(s, 0x1000u, kTlmmOpenDrainHigh);
+    for (unsigned i = 0; i < 200u; ++i) {
+        if ((pinRd(s, 0x1004u) & 1u) != 0u) return true;
+        IODelay(1);
+    }
+    return false;
+}
+
+static bool openSession(GpioSession &s) {
+    memset(&s, 0, sizeof(s));
+    if (!mapMmio(s.pins, kTlmmGpio44Base, kTlmmSpanBytes)) return false;
+    s.savedCfg[0] = pinRd(s, 0x0000u);
+    s.savedOut[0] = pinRd(s, 0x0004u);
+    s.savedCfg[1] = pinRd(s, 0x1000u);
+    s.savedOut[1] = pinRd(s, 0x1004u);
+    if (s.savedCfg[0] == UINT32_MAX || s.savedCfg[1] == UINT32_MAX) {
+        unmapMmio(s.pins);
+        return false;
+    }
+    s.active = true;
+    sdaHigh(s);
+    (void)sclHigh(s);
+    IODelay(5);
+    for (unsigned i = 0; i < 9u && !sdaIn(s); ++i) {
+        sclLow(s);
+        IODelay(5);
+        (void)sclHigh(s);
+        IODelay(5);
+    }
+    return true;
+}
+
+static void closeSession(GpioSession &s) {
+    if (!s.active) return;
+    sdaHigh(s);
+    (void)sclHigh(s);
+    IODelay(5);
+    pinWr(s, 0x0004u, s.savedOut[0] & 2u);
+    pinWr(s, 0x1004u, s.savedOut[1] & 2u);
+    pinWr(s, 0x0000u, s.savedCfg[0]);
+    pinWr(s, 0x1000u, s.savedCfg[1]);
+    s.active = false;
+    unmapMmio(s.pins);
+}
+
+static bool i2cStart(const GpioSession &s) {
+    sdaHigh(s);
+    if (!sclHigh(s)) return false;
+    IODelay(5);
+    sdaLow(s);
+    IODelay(5);
+    sclLow(s);
+    IODelay(5);
+    return true;
+}
+
+static void i2cStop(const GpioSession &s) {
+    sdaLow(s);
+    IODelay(5);
+    (void)sclHigh(s);
+    IODelay(5);
+    sdaHigh(s);
+    IODelay(5);
+}
+
+static bool i2cWriteByte(const GpioSession &s, uint8_t byte) {
+    for (unsigned bit = 0; bit < 8u; ++bit) {
+        if (byte & (0x80u >> bit)) sdaHigh(s);
+        else sdaLow(s);
+        IODelay(5);
+        if (!sclHigh(s)) return false;
+        IODelay(5);
+        sclLow(s);
+        IODelay(2);
+    }
+    sdaHigh(s);
+    IODelay(5);
+    if (!sclHigh(s)) return false;
+    IODelay(3);
+    const bool ack = !sdaIn(s);
+    IODelay(2);
+    sclLow(s);
+    IODelay(5);
+    return ack;
+}
+
+static bool i2cReadByte(const GpioSession &s, uint8_t &out, bool sendAck) {
+    uint8_t val = 0u;
+    sdaHigh(s);
+    for (unsigned bit = 0; bit < 8u; ++bit) {
+        IODelay(5);
+        if (!sclHigh(s)) return false;
+        IODelay(3);
+        val = static_cast<uint8_t>((val << 1) | (sdaIn(s) ? 1u : 0u));
+        IODelay(2);
+        sclLow(s);
+        IODelay(2);
+    }
+    if (sendAck) sdaLow(s);
+    else sdaHigh(s);
+    IODelay(5);
+    if (!sclHigh(s)) return false;
+    IODelay(5);
+    sclLow(s);
+    sdaHigh(s);
+    IODelay(5);
+    out = val;
+    return true;
+}
+
+static bool rawWrite(const GpioSession &s, uint8_t reg8, uint8_t val) {
+    for (unsigned tries = 0; tries < 2u; ++tries) {
+        if (i2cStart(s) &&
+            i2cWriteByte(s, static_cast<uint8_t>(kI2cAddr7 << 1)) &&
+            i2cWriteByte(s, reg8) &&
+            i2cWriteByte(s, val)) {
+            i2cStop(s);
+            return true;
+        }
+        i2cStop(s);
+        IODelay(10);
+    }
+    return false;
+}
+
+static bool rawRead(const GpioSession &s, uint8_t reg8, uint8_t &out) {
+    for (unsigned tries = 0; tries < 2u; ++tries) {
+        if (i2cStart(s) &&
+            i2cWriteByte(s, static_cast<uint8_t>(kI2cAddr7 << 1)) &&
+            i2cWriteByte(s, reg8) &&
+            i2cStart(s) &&
+            i2cWriteByte(s, static_cast<uint8_t>((kI2cAddr7 << 1) | 1u)) &&
+            i2cReadByte(s, out, false)) {
+            i2cStop(s);
+            return true;
+        }
+        i2cStop(s);
+        IODelay(10);
+    }
+    return false;
+}
+
+static bool selectPage(const GpioSession &s, uint8_t page) {
+    if (gWcd.pageValid && gWcd.curPage == page) return true;
+    if (!rawWrite(s, 0x00u, page)) {
+        gWcd.pageValid = false;
+        return false;
+    }
+    gWcd.curPage = page;
+    gWcd.pageValid = true;
+    return true;
+}
+
+static bool readReg(const GpioSession &s, uint16_t reg, uint8_t &out) {
+    if (!selectPage(s, static_cast<uint8_t>(reg >> 8))) return false;
+    return rawRead(s, static_cast<uint8_t>(reg & 0xffu), out);
+}
+
+static bool writeReg(const GpioSession &s, uint16_t reg, uint8_t val) {
+    if (!selectPage(s, static_cast<uint8_t>(reg >> 8))) return false;
+    return rawWrite(s, static_cast<uint8_t>(reg & 0xffu), val);
+}
+
+static bool updateBits(const GpioSession &s, uint16_t reg, uint8_t mask, uint8_t val) {
+    uint8_t cur = 0u;
+    if (!readReg(s, reg, cur)) return false;
+    const uint8_t next = static_cast<uint8_t>((cur & ~mask) | (val & mask));
+    if (next == cur) return true;
+    return writeReg(s, reg, next);
+}
+
+static void ensureInit() {
+    if (!gWcd.inited) {
+        gWcd.lock = IOLockAlloc();
+        gWcd.inited = (gWcd.lock != nullptr);
+    }
+}
+
+/* Matches Lenovo factory wcd_usbss_pd_pu_enable + wcd_usbss_standby_control_locked(0)
+ * + wcd_usbss_update_reg_init common power-up sequence. */
+static bool wakeAndEnableCommonLocked(const GpioSession &s) {
+    gWcd.pageValid = false;
+    uint8_t cntl = 0u, swEn = 0u, swSel = 0u;
+    if (!readReg(s, kRegUsbSsCntl, cntl)) {
+        if (!gWcd.probed) {
+            gWcd.probed = true;
+            gWcd.present = false;
+            printf("TB710FU WCD9395: not responding on GPIO44/45 addr=0x0e\n");
+        }
+        return false;
+    }
+    (void)readReg(s, kRegSwSettingsEn, swEn);
+    (void)readReg(s, kRegSwSelect0, swSel);
+    if (!gWcd.probed) {
+        gWcd.probed = true;
+        gWcd.present = true;
+        printf("TB710FU WCD9395: probed addr=0x0e cntl=0x%02x en=0x%02x sel0=0x%02x\n",
+               cntl, swEn, swSel);
+    }
+
+    /* wcd_usbss_pd_pu_enable */
+    (void)updateBits(s, kRegPmpOut1,  0x20u, 0x00u);
+    (void)updateBits(s, kRegPmpMisc1, 0x20u, 0x00u);
+    (void)updateBits(s, kRegRcoMisc2, 0x01u, 0x01u);
+    (void)updateBits(s, kRegDpEn,     0x01u, 0x01u);
+    (void)updateBits(s, kRegMg1Bias,  0x01u, 0x01u);
+    (void)updateBits(s, kRegMg2Bias,  0x01u, 0x01u);
+
+    /* Exit standby if STANDBY_STATE (bit 4) was asserted, and select USB_SS_MODE_USB (5) */
+    if ((cntl & 0x10u) != 0u) {
+        (void)updateBits(s, kRegUsbSsCntl, 0x10u, 0x00u);
+        IOSleep(10);
+    }
+    (void)updateBits(s, kRegUsbSsCntl, 0x17u, 0x05u);
+
+    /* wcd_usbss_update_reg_init: manual switch source + 2x dynamic boost + CPLDO */
+    (void)updateBits(s, kRegFuncEnable, 0x03u, 0x01u);
+    (void)updateBits(s, kRegDpDnMisc1,  0x09u, 0x09u);
+    (void)updateBits(s, kRegMg1Misc,    0x24u, 0x24u);
+    (void)updateBits(s, kRegMg2Misc,    0x24u, 0x24u);
+    (void)updateBits(s, kRegCpldoCtl2,  0xffu, 0xffu);
+    return true;
+}
+
+/* Enable USB 2.0 D+/D- matrix switches (DPR->DP, DNL->DN) + High-Speed Equalizer (0x415 bit 7),
+ * preserving any concurrently active DisplayPort AUX SBU1/SBU2 bits (0x403[6:5], 0x404[7:6]). */
+static bool setUsbHost(bool enable) {
+    ensureInit();
+    if (!gWcd.lock) return false;
+    IOLockLock(gWcd.lock);
+    GpioSession s = {};
+    bool ok = false;
+    if (openSession(s) && wakeAndEnableCommonLocked(s)) {
+        if (enable) {
+            (void)updateBits(s, kRegSwSelect1, 0x01u, 0x00u);
+            /* Preserve DP_AUX bits [7:6], clear audio [1:0], route DNL->DN (1<<4) | DPR->DP (1<<2) = 0x14 */
+            (void)updateBits(s, kRegSwSelect0, 0x3fu, 0x14u);
+            /* DEVICE_ENABLE (0x80) | DNL (0x10) | DPR (0x08), clear audio [2:0], preserve DP_AUX [6:5] */
+            ok = updateBits(s, kRegSwSettingsEn, 0x9fu, 0x98u) &&
+                 updateBits(s, kRegEqualizer1, 0x80u, 0x80u);
+        } else {
+            /* Keep DPR/DNL closed for peripheral CDC mode (matching factory standby_enable=0 behavior) */
+            ok = updateBits(s, kRegSwSettingsEn, 0x98u, 0x98u);
+        }
+        uint8_t enRb = 0u, selRb = 0u, eqRb = 0u;
+        (void)readReg(s, kRegSwSettingsEn, enRb);
+        (void)readReg(s, kRegSwSelect0, selRb);
+        (void)readReg(s, kRegEqualizer1, eqRb);
+        printf("TB710FU WCD9395: USB host=%u ok=%u en=0x%02x sel0=0x%02x eq=0x%02x\n",
+               enable ? 1u : 0u, ok ? 1u : 0u, enRb, selRb, eqRb);
+    }
+    closeSession(s);
+    IOLockUnlock(gWcd.lock);
+    return ok;
+}
+
+/* Enable or disable DisplayPort AUX SBU1/SBU2 switches (MG1/MG2) while preserving USB D+/D-.
+ * reverse == false (CC1 normal): 0x404[7:6] = 0x40 (AUXP->MG1, AUXM->MG2)
+ * reverse == true  (CC2 flip):   0x404[7:6] = 0x80 (AUXP->MG2, AUXM->MG1) */
+static bool setDpAux(bool enable, bool reverse) {
+    ensureInit();
+    if (!gWcd.lock) return false;
+    IOLockLock(gWcd.lock);
+    GpioSession s = {};
+    bool ok = false;
+    if (openSession(s) && wakeAndEnableCommonLocked(s)) {
+        if (enable) {
+            (void)updateBits(s, kRegDispAuxpCtl, 0x07u, 0x01u);
+            (void)updateBits(s, kRegDispAuxpThr, 0xe0u, 0xe0u);
+            /* Break-before-make on DP AUX switches per wcd_usbss_display_port_switch_update */
+            (void)updateBits(s, kRegSwSettingsEn, 0x60u, 0x00u);
+            (void)updateBits(s, kRegSwSelect0, 0xc0u, reverse ? 0x80u : 0x40u);
+            ok = updateBits(s, kRegSwSettingsEn, 0xe0u, 0xe0u);
+            IODelay(50);
+            uint8_t st = 0u, enRb = 0u, selRb = 0u;
+            (void)readReg(s, kRegSwStatus1, st);
+            (void)readReg(s, kRegSwSettingsEn, enRb);
+            (void)readReg(s, kRegSwSelect0, selRb);
+            printf("TB710FU WCD9395: DP AUX on rev=%u en=0x%02x sel0=0x%02x mg_status=0x%02x\n",
+                   reverse ? 1u : 0u, enRb, selRb, static_cast<uint8_t>(st & 0xccu));
+        } else {
+            (void)updateBits(s, kRegSwSelect0, 0xc0u, 0x00u);
+            ok = updateBits(s, kRegSwSettingsEn, 0x60u, 0x00u);
+            printf("TB710FU WCD9395: DP AUX off ok=%u\n", ok ? 1u : 0u);
+        }
+    }
+    closeSession(s);
+    IOLockUnlock(gWcd.lock);
+    return ok;
+}
+
+} // namespace WcdUsbss

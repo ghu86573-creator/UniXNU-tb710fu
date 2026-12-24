@@ -144,6 +144,13 @@ bool repeaterSetHostMode(bool host)
     }
     bool ok = false;
     if (apid >= 0 && mapMmio(chn, kSpmiChnBase + 0x1000ULL * static_cast<uint64_t>(apid), 0x1000)) {
+        if (host) {
+            /* Refresh Lenovo TB710FU PM8550B eUSB2 tuning (dtbo_12: 0x51=0x08, 0x54=0x03, 0x57=0x05) */
+            (void)spmiWriteByte(chn.va, 0x46u, 0x80u);
+            (void)spmiWriteByte(chn.va, 0x51u, 0x08u);
+            (void)spmiWriteByte(chn.va, 0x54u, 0x03u);
+            (void)spmiWriteByte(chn.va, 0x57u, 0x05u);
+        }
         const uint8_t force = host ? (1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
         ok = spmiWriteByte(chn.va, 0xe8u, force) && spmiWriteByte(chn.va, 0xedu, force);
         printf("TB710FU OTG: PM8550B clock force=%02x ok=%u\n", force, ok ? 1u : 0u);
@@ -361,6 +368,7 @@ static uint32_t gAltModeMux = 0u;        // 0=none, 1=usb3, 2=dp4, 3=usb3+dp
 static uint32_t gAltModeOrient = 0xffu;  // 0=CC1 normal, 1=CC2 reverse, >=2=unknown
 static uint32_t gDpAuxActive = 0u;
 
+#include "Tb710fuWcdUsbss.h"
 #include "Tb710fuUsb3Phy.h"
 #include "Tb710fuDp.h"
 
@@ -514,7 +522,10 @@ bool switchDwc3Role(bool host)
         // active so PIPE clock gating never stalls U3->U0 LFPS exit on SCSI/Bulk I/O.
         phy.suspendAfterStart = usb3Mode == 7 && phy.ready && phy.linkConfigured;
     }
-    if (host && usb3Mode == 6 && phy.linkConfigured) {
+    // Lenovo SM8650 factory dwc3_otg_start_host unconditionally enables GUCTL.SPRSCTRLTRANSEN
+    // (bit 17) in Host mode so SETUP/DATA/STATUS control stages never pack into one microframe
+    // across external USB 2.0 Hubs (e.g. Type-C multiport docks).
+    if (host && !phy.sparseControl) {
         phy.savedSparse = gbl.va[0x12c / 4] & kSparseControl;
         phy.sparseControl = true;
     }
@@ -539,7 +550,14 @@ bool switchDwc3Role(bool host)
         *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12);
         barrier();
         gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u; // GSBUSCFG0: coherent AXI reqinfo
-        gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14); // GUCTL: HSTINAUTORETRY
+        gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14) | kSparseControl; // GUCTL: HSTINAUTORETRY | SPRSCTRLTRANSEN
+        if (ip == 0x3331u) {
+            // Lenovo SM8650 dwc3-msm errata for DWC_usb31 >= 1.80a (0x3139302a):
+            // GUCTL1[23:21]=1 (IP_GAP_ADD_ON for eUSB2 repeater + WCD9395 + USB2 Hub turnaround),
+            // GUCTL1[8]=1 (RESUME_OPMODE_HS_HOST), GUCTL3[16]=1 (split/retry erratum).
+            gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) | (1u << 21) | (1u << 8);
+            gbl.va[0x60c / 4] = gbl.va[0x60c / 4] | (1u << 16);
+        }
         barrier();
         for (unsigned i = 0; i < 100 && (gbl.va[0x118 / 4] & 3u) != 1u; ++i) IODelay(100);
     } else {
@@ -1279,6 +1297,9 @@ static OtgRole enterHostMode()
     }
     gOtgStage = 12;
 
+    // WCD9395 Type-C USB2 D+/D- switch + High-Speed equalizer (preserves DP AUX if active)
+    (void)WcdUsbss::setUsbHost(true);
+
     // PM8550B eUSB2 repeater -> Host mode
     if (!repeaterSetHostMode(true)) {
         return hostStartFailed(-14, true, false);
@@ -1364,11 +1385,14 @@ static OtgRole enterHostMode()
                 }
             }
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
-            gbl.va[0x12c / 4] = guctlBefore | (1u << 14) |
-                (Usb3Phy::state.sparseControl ? kSparseControl : 0u);
+            gbl.va[0x12c / 4] = guctlBefore | (1u << 14) | kSparseControl;
+            if ((gbl.va[0x120 / 4] >> 16) == 0x3331u) {
+                gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) | (1u << 21) | (1u << 8);
+                gbl.va[0x60c / 4] = gbl.va[0x60c / 4] | (1u << 16);
+            }
             barrier();
-            if (Usb3Phy::state.sparseControl)
-                printf("TB710FU OTG: sparse post-xhci guctl=%08x\n", gbl.va[0x12c / 4]);
+            printf("TB710FU OTG: post-xhci errata guctl=%08x guctl1=%08x guctl3=%08x\n",
+                   gbl.va[0x12c / 4], gbl.va[0x11c / 4], gbl.va[0x60c / 4]);
             volatile uint32_t *op = gXhciRegs.va + capLen / 4u;
             if (Usb3Phy::state.linkConfigured) {
                 // Clear U1/U2 LPM timeouts on SS Port 2 per SM8650 snps,dis-u1/u2-entry-quirk.
@@ -1733,6 +1757,18 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
     if (connected == 0) {
         __atomic_store_n(&gAltModeMux, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gAltModeOrient, 0xffu, __ATOMIC_RELEASE);
+        if (DpCtrl::gDp.started && DpCtrl::gDp.lock) {
+            IOLockLock(DpCtrl::gDp.lock);
+            if (DpCtrl::gDp.muxCtrl != 0u || DpCtrl::gDp.svid != 0u || DpCtrl::gDp.hpdState != 0u) {
+                DpCtrl::gDp.muxCtrl = 0u;
+                DpCtrl::gDp.svid = 0u;
+                DpCtrl::gDp.hpdState = 0u;
+                DpCtrl::gDp.hpdIrq = 0u;
+                DpCtrl::gDp.workPending = true;
+                IOLockWakeup(DpCtrl::gDp.lock, &DpCtrl::gDp.workPending, false);
+            }
+            IOLockUnlock(DpCtrl::gDp.lock);
+        }
     }
     const uint32_t curMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
     if (connected != 0 && (partner == 2 || partner == 4 || curMux == 3u)) {
