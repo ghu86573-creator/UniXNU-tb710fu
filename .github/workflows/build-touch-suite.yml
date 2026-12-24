@@ -10,8 +10,8 @@ defaults:
     shell: bash
 jobs:
   touch-suite:
-    runs-on: macos-26
-    timeout-minutes: 20
+    runs-on: macos-26-intel
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -19,8 +19,9 @@ jobs:
       - name: Build 4K-pagesigned OPDTouchControl.app and ControlWidget.appex
         run: |
           set -euo pipefail
-          if [ ! -d "$DEVELOPER_DIR" ]; then
-            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+          if [ ! -d "${DEVELOPER_DIR:-}" ]; then
+            latest_xc=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+            export DEVELOPER_DIR="${latest_xc:-/Applications/Xcode.app/Contents/Developer}"
           fi
           xcodebuild -version
           out=.work/touch-out
