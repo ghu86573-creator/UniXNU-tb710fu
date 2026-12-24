@@ -80,11 +80,26 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          if [ "$(uname -m)" = "x86_64" ]; then
+            echo "Installing official prebuilt LLVM 19.1.7 macOS-X64 binary..."
+            llvm_dir="$(brew --prefix)/opt/llvm"
+            lld_dir="$(brew --prefix)/opt/lld"
+            sudo mkdir -p "$llvm_dir"
+            curl -fsSL --retry 3 https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz \
+              | sudo tar -xJf - --strip-components=1 -C "$llvm_dir"
+            sudo ln -sfn "$llvm_dir" "$lld_dir"
+            echo "$llvm_dir/bin" >> "$GITHUB_PATH"
+            export PATH="$llvm_dir/bin:$PATH"
+            test -x "$(brew --prefix llvm)/bin/llvm-nm"
+            brew install mtools dtc
+          else
+            brew install llvm lld mtools dtc
+          fi
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          which llvm-objcopy llvm-nm ld64.lld
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
