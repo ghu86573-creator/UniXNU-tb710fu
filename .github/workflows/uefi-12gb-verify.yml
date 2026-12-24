@@ -1,0 +1,66 @@
+name: TB710FU 12 GiB UEFI LZMA verification
+
+# Verification only; no installation, artifact publication or cache.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tb710fu-uefi-12gb-verify
+  cancel-in-progress: false
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+defaults:
+  run:
+    shell: bash
+jobs:
+  firmware-12gb-verify:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check Apple Silicon host and Xcode
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          path: .work/uefi-sheng
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Validate 12 GiB memory policy
+        run: python3 -B firmware/overlay/Platforms/Lenovo/tb710fuPkg/Tools/check-board.py --ram-gib 12
+      - name: Check firmware patches against pinned sources
+        run: python3 tools/ci_firmware.py check-patches --lzma --ram-gib 12
+      - name: Install CLANGPDB host tools
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc nasm acpica
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      - name: Build 12 GiB LZMA firmware and verify linked modules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_firmware.py build --lzma --ram-gib 12
+      - name: Independently recheck FD memory configuration
+        run: |
+          set -euo pipefail
+          python3 -B firmware/overlay/Platforms/Lenovo/tb710fuPkg/Tools/check-board.py --ram-gib 12 --fd .work/firmware-artifacts/12gb/SILICIUM_UEFI.fd
+          python3 -c 'import json; p=json.load(open(".work/firmware-artifacts/12gb/firmware-result.json")); assert p["memory_profile"]["ram_gib"] == 12 and p["bytes"] == 3145728 and p["lzma_kernel"]["darwinboot_patched"] and not p["vendor_binary_inputs"] and not p["hardware_boot_verified"]; print(json.dumps({"memory_profile": p["memory_profile"], "lzma_kernel": p["lzma_kernel"], "sha256":p["sha256"], "hardware_boot_verified":False}))'
+          echo '12 GiB linked firmware recheck: PASS (hardware boot not qualified).' >> "$GITHUB_STEP_SUMMARY"
