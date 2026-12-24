@@ -22,7 +22,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -67,14 +67,32 @@ jobs:
         with:
           path: ~/Library/Caches/Homebrew
           key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
-      - name: Install the official host tools
+      - name: Install the official host tools (prebuilt osx-64)
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          curl -fsSL -o /tmp/micromamba https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64
+          chmod +x /tmp/micromamba
+          /tmp/micromamba create -y -q -p /tmp/llvm-env -c conda-forge clang=23.1.7 clangxx=23.1.7 llvm-tools=23.1.7 lld=23.1.7 dtc=1.7.2
+          sudo mkdir -p /usr/local/opt /usr/local/bin
+          sudo ln -sfn /tmp/llvm-env /usr/local/opt/llvm
+          sudo ln -sfn /tmp/llvm-env /usr/local/opt/lld
+          for b in dtc fdtget fdtput fdtoverlay fdtdump; do
+            [ -x "/tmp/llvm-env/bin/$b" ] && sudo ln -sfn "/tmp/llvm-env/bin/$b" "/usr/local/bin/$b"
+          done
           if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            curl -fsSL https://dotat.at/prog/unifdef/unifdef-2.12.tar.xz | tar -xJ -C /tmp
+            /usr/bin/clang -std=gnu11 -O2 /tmp/unifdef-2.12/unifdef.c -o /tmp/unifdef
+            sudo install -m 0755 /tmp/unifdef /usr/local/bin/unifdef
           fi
+          if ! command -v mcopy >/dev/null; then
+            curl -fsSL https://ftpmirror.gnu.org/mtools/mtools-4.0.48.tar.gz | tar -xz -C /tmp
+            (cd /tmp/mtools-4.0.48 && CC=/usr/bin/clang CFLAGS="-std=gnu11 -O2 -Wno-implicit-function-declaration" LDFLAGS="-liconv" ./configure --prefix=/usr/local --without-x --disable-floppyd >/dev/null && make -j4 >/dev/null && sudo make install >/dev/null)
+          fi
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/local/bin:$PATH"
+          /usr/local/opt/llvm/bin/clang --version
+          /usr/local/opt/llvm/bin/ld64.lld --version
+          for t in mcopy mdir mformat mtype dtc fdtput unifdef; do command -v "$t"; done
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
