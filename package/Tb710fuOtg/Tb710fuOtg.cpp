@@ -356,6 +356,11 @@ static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
     return (config & (selection | disable)) == wanted;
 }
 
+// Shared Type-C Combo Dock state between Usb3Phy and DpPhy (QMP Combo PHY @ 0x088e8000).
+static uint32_t gAltModeMux = 0u;        // 0=none, 1=usb3, 2=dp4, 3=usb3+dp
+static uint32_t gAltModeOrient = 0xffu;  // 0=CC1 normal, 1=CC2 reverse, >=2=unknown
+static uint32_t gDpAuxActive = 0u;
+
 #include "Tb710fuUsb3Phy.h"
 #include "Tb710fuDp.h"
 
@@ -438,11 +443,13 @@ bool switchDwc3Role(bool host)
         barrier();
     }
     const int usb3Mode = host ? __atomic_load_n(&gUsb3Requested, __ATOMIC_ACQUIRE) : 0;
+    const bool comboPhy = (usb3Mode == 5) || (usb3Mode == 8) ||
+                          (__atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE) == 3u);
     if (host && usb3Mode > 0 && !DpPhy::gPhy.dpOnly4Lane) {
         // Clear UX_EXIT_PX (bit 27) and SUSPHY (bit 17) before PHY init per Linux dwc3_ss_phy_setup.
         gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
         barrier();
-        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5);
+        (void)Usb3Phy::start(qs, usb3Mode == 2, comboPhy);
     }
     if (!host && Usb3Phy::state.suspendAfterStart) {
         // Undo the host setting while PIPE is still selected, before CDC clock recovery.
@@ -450,8 +457,10 @@ bool switchDwc3Role(bool host)
         barrier();
         printf("TB710FU OTG: SUSPHY exit pipe=%08x\n", gbl.va[0x2c0 / 4]);
     }
+    // Lock SuperSpeed to 5 Gbps Gen 1 matching kTb710fuQmpInit SERDES table (except raw mode 1 diagnostic).
+    const bool forceGen1 = (usb3Mode != 1);
     if (Usb3Phy::state.ready && ip == 0x3331u &&
-        !configureHostLink(gbl.va, qs, host, usb3Mode == 4)) {
+        !configureHostLink(gbl.va, qs, host, forceGen1)) {
         printf("TB710FU OTG: USB31 link readback failed host=%u\n", host ? 1u : 0u);
         unmapMmio(scratch);
         unmapMmio(gbl);
@@ -1350,6 +1359,9 @@ static OtgRole enterHostMode()
             gbl.va[0x2c0 / 4] = (pipeBefore & ~((1u << 27) | (1u << 17))) | suspend;
             if (Usb3Phy::state.linkConfigured) {
                 gbl.va[kLinkLfpsRxTim] = (gbl.va[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
+                if (__atomic_load_n(&gUsb3Requested, __ATOMIC_ACQUIRE) != 1) {
+                    gbl.va[kLinkControl] = gbl.va[kLinkControl] | (1u << 10); // Keep 5 Gbps Gen 1 after HCRST
+                }
             }
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
             gbl.va[0x12c / 4] = guctlBefore | (1u << 14) |
@@ -1718,14 +1730,19 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
     }
     int nextRole = gRoleWanted;
     gCableDetached = connected == 0;
-    if (connected != 0 && (partner == 2 || partner == 4)) {
+    if (connected == 0) {
+        __atomic_store_n(&gAltModeMux, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAltModeOrient, 0xffu, __ATOMIC_RELEASE);
+    }
+    const uint32_t curMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
+    if (connected != 0 && (partner == 2 || partner == 4 || curMux == 3u)) {
         nextRole = kRoleHost;
-    } else if (connected != 0 && partner == 1) {
+    } else if (connected != 0 && partner == 1 && curMux != 3u) {
         nextRole = kRoleDevice;
     }
     if (gRoleWanted != nextRole) {
-        printf("TB710FU OTG: UCSI conn=%d usb=%d partner=%d status=%08x -> role=%s\n",
-               connected, usb, partner, status, nextRole == kRoleHost ? "host" : "device");
+        printf("TB710FU OTG: UCSI conn=%d usb=%d partner=%d mux=%u status=%08x -> role=%s\n",
+               connected, usb, partner, curMux, status, nextRole == kRoleHost ? "host" : "device");
         gRoleWanted = nextRole;
         IOLockWakeup(gRoleLock, &gRoleWanted, false);
     }
@@ -1736,6 +1753,19 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
                                           uint16_t svid, uint8_t pin_assignment,
                                           uint8_t hpd_state, uint8_t hpd_irq)
 {
+    __atomic_store_n(&gAltModeMux, static_cast<uint32_t>(mux_ctrl), __ATOMIC_RELEASE);
+    __atomic_store_n(&gAltModeOrient, static_cast<uint32_t>(orientation), __ATOMIC_RELEASE);
+    if (gOtgMode == 1 && gRoleLock && mux_ctrl == 3u) {
+        IOLockLock(gRoleLock);
+        if (gRoleWanted != kRoleBlocked && gRoleWanted != kRoleHost) {
+            gCableDetached = false;
+            gRoleWanted = kRoleHost;
+            printf("TB710FU OTG: AltMode USB3+DP dock attached (orient=%u pin=%u) -> role=host\n",
+                   orientation, pin_assignment);
+            IOLockWakeup(gRoleLock, &gRoleWanted, false);
+        }
+        IOLockUnlock(gRoleLock);
+    }
     if (!DpCtrl::gDp.started || !DpCtrl::gDp.lock) {
         DpCtrl::gDp.port = port;
         DpCtrl::gDp.orientation = orientation;

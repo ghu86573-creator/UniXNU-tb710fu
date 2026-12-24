@@ -1,0 +1,47 @@
+name: TB710FU OPDTouchControl Liquid Glass Touch Suite
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+defaults:
+  run:
+    shell: bash
+jobs:
+  touch-suite:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build 4K-pagesigned OPDTouchControl.app and ControlWidget.appex
+        run: |
+          set -euo pipefail
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+          fi
+          xcodebuild -version
+          out=.work/touch-out
+          mkdir -p "$out"
+          OPD_CODESIGN_ID="-" bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$out"
+          app="$out/OPDTouchControl.app"
+          appex="$app/Contents/PlugIns/OPDTouchControlWidget.appex"
+          codesign --verify --deep --strict "$app"
+          cdh_app=$(codesign --display --verbose=4 "$app" 2>&1 | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p')
+          cdh_ext=$(codesign --display --verbose=4 "$appex" 2>&1 | sed -n 's/^CDHash=\([0-9a-f]\{40\}\)$/\1/p')
+          echo "app_cdhash=$cdh_app"
+          echo "appex_cdhash=$cdh_ext"
+          test -n "$cdh_app" && test -n "$cdh_ext"
+          mkdir -p .work/pkg
+          printf "%s\n%s\n" "$cdh_app" "$cdh_ext" > .work/pkg/cdhashes.txt
+          cp tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist .work/pkg/
+          tar -C "$out" -czf .work/pkg/OPDTouchControl.app.tar.gz OPDTouchControl.app
+          ls -lh .work/pkg/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-touch-suite-${{ github.run_id }}
+          path: .work/pkg/
+          if-no-files-found: error
+          retention-days: 3

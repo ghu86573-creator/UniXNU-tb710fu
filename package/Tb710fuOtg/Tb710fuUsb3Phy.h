@@ -104,6 +104,12 @@ static bool setAuxSource(uint32_t configuration)
 
 static bool orientation(bool &reverse)
 {
+    const uint32_t amMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
+    const uint32_t amOri = __atomic_load_n(&gAltModeOrient, __ATOMIC_ACQUIRE);
+    if (amMux != 0u && amOri <= 1u) {
+        reverse = (amOri == 1u);
+        return true;
+    }
     MmioRegion pin = {};
     if (!mapMmio(pin, kOrientation, 0x1000)) return false;
     const uint32_t first = read(pin, 4);
@@ -117,6 +123,7 @@ static bool orientation(bool &reverse)
 
 static void stop()
 {
+    const bool dpActive = __atomic_load_n(&gDpAuxActive, __ATOMIC_ACQUIRE) != 0u;
     if (state.started) {
         change(state.phy, kPcsReset, 1, 1);
         change(state.phy, kPcsStart, 3, 0);
@@ -124,27 +131,30 @@ static void stop()
     }
     if (state.clocksChanged) {
         // qmp_combo_com_exit asserts both resets before disabling PIPE.
-        // On this board a saved 0x80000001 means a halted clock. Replaying
-        // the enable bit after PCS startup left it running on reattachment.
-        change(state.domain, kPhyReset, 1, 1);
-        change(state.domain, kCommonReset, 1, 1);
-        IODelay(10);
+        // Preserve shared COM/AUX/GDSC when DP Alt-Mode is still active on a combo dock.
+        if (!dpActive) {
+            change(state.domain, kPhyReset, 1, 1);
+            change(state.domain, kCommonReset, 1, 1);
+            IODelay(10);
+        }
         change(state.gcc, kPipe, 1, 0);
         change(state.gcc, kPipeSource, 3, state.pipeSource);
-        change(state.gcc, kCommonAux, 1, state.commonAux);
-        change(state.gcc, kAux, 1, state.aux);
-        if (!setAuxSource(state.auxConfig)) printf("TB710FU OTG: USB3 AUX restore timeout\n");
-        change(state.domain, kCommonReset, 1, state.commonReset);
-        change(state.domain, kPhyReset, 1, state.phyReset);
+        if (!dpActive) {
+            change(state.gcc, kCommonAux, 1, state.commonAux);
+            change(state.gcc, kAux, 1, state.aux);
+            if (!setAuxSource(state.auxConfig)) printf("TB710FU OTG: USB3 AUX restore timeout\n");
+            change(state.domain, kCommonReset, 1, state.commonReset);
+            change(state.domain, kPhyReset, 1, state.phyReset);
+        }
         if (!(state.pipe & 0x80000000u)) change(state.gcc, kPipe, 1, state.pipe);
         IODelay(10);
-        printf("TB710FU OTG: USB3 stopped pipe=%08x\n", read(state.gcc, kPipe));
+        printf("TB710FU OTG: USB3 stopped pipe=%08x dpActive=%u\n", read(state.gcc, kPipe), dpActive ? 1u : 0u);
     }
-    if (state.domainChanged) change(state.domain, kPower, 1u | (1u << 11), state.power);
+    if (state.domainChanged && !dpActive) change(state.domain, kPower, 1u | (1u << 11), state.power);
     unmapMmio(state.phy);
     unmapMmio(state.domain);
     unmapMmio(state.gcc);
-    if (state.rail && !tb710fu_cdc_usb3_supply(0)) printf("TB710FU OTG: USB3 supply release failed\n");
+    if (state.rail && !dpActive && !tb710fu_cdc_usb3_supply(0)) printf("TB710FU OTG: USB3 supply release failed\n");
     state = {};
 }
 
@@ -175,9 +185,10 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
     if (state.power == UINT32_MAX || state.auxConfig == UINT32_MAX || state.pipeSource == UINT32_MAX ||
         state.phyReset == UINT32_MAX || state.commonReset == UINT32_MAX || state.aux == UINT32_MAX ||
         state.commonAux == UINT32_MAX || state.pipe == UINT32_MAX) return fail("clock registers");
+    const bool dpActive = __atomic_load_n(&gDpAuxActive, __ATOMIC_ACQUIRE) != 0u;
     const bool inheritedAux = ((state.aux | state.commonAux) & 1u) != 0;
     const bool pipeRunning = (state.pipe & 0x80000001u) == 1u;
-    if (pipeRunning || (inheritedAux && (state.auxConfig & 0x700u))) return fail("clock ownership");
+    if (pipeRunning || (!dpActive && inheritedAux && (state.auxConfig & 0x700u))) return fail("clock ownership");
     if (!tb710fu_cdc_usb3_supply(1)) return fail("ldog3");
     state.rail = true;
     state.domainChanged = true;
@@ -187,11 +198,13 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
     change(state.domain, kPower, 1u << 11, 1u << 11);
     state.clocksChanged = true;
     if (state.pipe & 1u) change(state.gcc, kPipe, 1, 0);
-    change(state.domain, kPhyReset, 1, 1);
-    change(state.domain, kCommonReset, 1, 1);
-    IODelay(10);
-    change(state.domain, kCommonReset, 1, 0);
-    change(state.domain, kPhyReset, 1, 0);
+    if (!dpActive) {
+        change(state.domain, kPhyReset, 1, 1);
+        change(state.domain, kCommonReset, 1, 1);
+        IODelay(10);
+        change(state.domain, kCommonReset, 1, 0);
+        change(state.domain, kPhyReset, 1, 0);
+    }
     if (!inheritedAux && !setAuxSource(1)) return fail("AUX source");
     change(state.gcc, kAux, 1, 1);
     change(state.gcc, kCommonAux, 1, 1);
@@ -202,14 +215,23 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
     IODelay(10);
     if (!(read(state.gcc, kPipe) & 1u)) return fail("PIPE");
     const MmioRegion &phy = state.phy;
-    change(phy, 0x08, 1, 1);
-    change(phy, 0x1c, 0xf, 0xf);
-    write(phy, 0x10, state.reverse ? 3u : 2u);
-    // Qualcomm's USB3+DP configuration releases both reset overrides.
-    write(phy, 0x00, combo ? 3u : 1u);
-    change(phy, 0x1c, combo ? 0xfu : 0xcu, 0);
-    change(phy, 0x0c, 3, 0);
-    change(phy, 0x04, 1, 0);
+    if (!dpActive) {
+        change(phy, 0x08, 1, 1);
+        change(phy, 0x1c, 0xf, 0xf);
+        write(phy, 0x10, state.reverse ? 3u : 2u);
+        // Qualcomm's USB3+DP configuration releases both reset overrides.
+        write(phy, 0x00, combo ? 3u : 1u);
+        change(phy, 0x1c, combo ? 0xfu : 0xcu, 0);
+        change(phy, 0x0c, 3, 0);
+        change(phy, 0x04, 1, 0);
+    } else {
+        // DP Alt-Mode already initialized QMP COM: enable USB3 alongside DP without resetting DP!
+        change(phy, 0x08, 1, 1);
+        write(phy, 0x10, state.reverse ? 3u : 2u);
+        write(phy, 0x00, 3u);
+        change(phy, 0x1c, 0xcu, 0);
+        change(phy, 0x04, 1, 0);
+    }
     change(phy, kPcsPower, 1, 1);
     state.started = true;
     for (const auto &setting : kTb710fuQmpInit) write(phy, setting.offset, setting.value);

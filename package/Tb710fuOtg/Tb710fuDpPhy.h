@@ -245,18 +245,27 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         IODelay(20);
     }
 
-    /* DP COM init: power up, override resets, select orientation and mode */
-    wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
-    wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, 0x15u);
-    /* TYPEC_CTRL: SW_PORTSELECT (bit 0) | SW_PORTSELECT_MUX (bit 1); bit 0 = reverse */
-    wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
-    /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
-    wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
-    /* Deassert DP PHY reset (keep USB3 reset if DP-only, or release both if combo) */
-    wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? 0x04u : 0x00u);
-    wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
-    IODelay(10);
-    wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    if (!Usb3Phy::state.ready || dpOnly4Lane) {
+        /* DP COM init: power up, override resets, select orientation and mode */
+        wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, 0x15u);
+        /* TYPEC_CTRL: SW_PORTSELECT (bit 0) | SW_PORTSELECT_MUX (bit 1); bit 0 = reverse */
+        wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
+        /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
+        /* Deassert DP PHY reset (keep USB3 reset if DP-only, or release both if combo) */
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? 0x04u : 0x00u);
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
+        IODelay(10);
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    } else {
+        /* USB3 is already running on this combo dock: enable DP mode without resetting USB3! */
+        wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
+        wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x03u);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl) & ~0x03u);
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    }
 
     /* qmp_v4_dp_aux_init */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
@@ -281,6 +290,7 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     gPhy.reverse = reverse;
     gPhy.dpOnly4Lane = dpOnly4Lane;
     gPhy.auxReady = true;
+    __atomic_store_n(&gDpAuxActive, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -435,8 +445,13 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
 }
 
 static void powerOff() {
+    __atomic_store_n(&gDpAuxActive, 0u, __ATOMIC_RELEASE);
     if (gPhy.mapped) {
         wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
+    }
+    if (gPhy.rail && !Usb3Phy::state.ready) {
+        if (tb710fu_cdc_usb3_supply) (void)tb710fu_cdc_usb3_supply(0);
+        gPhy.rail = false;
     }
     gPhy.pllReady = false;
     gPhy.auxReady = false;
