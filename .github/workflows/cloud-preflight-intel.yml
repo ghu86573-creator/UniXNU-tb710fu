@@ -1,0 +1,25 @@
+name: Cloud toolchain preflight (Intel)
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  preflight-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Check Intel macOS toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = x86_64
+          ls -d /Applications/Xcode_*.app
+          test -d /Applications/Xcode_26.6.app/Contents/Developer
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          python3 --version
+          df -h .
+          printf 'Intel runner prerequisites verified; kernel build not tested.\n' >> "$GITHUB_STEP_SUMMARY"
