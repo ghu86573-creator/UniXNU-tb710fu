@@ -1,0 +1,90 @@
+name: TB710FU macOS 27 prelink verification (Intel)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tb710fu-macos-cloud
+  cancel-in-progress: false
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+defaults:
+  run:
+    shell: bash
+jobs:
+  kernel-intel-verify:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - name: Check Intel host and pinned Xcode
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          df -h .
+      - name: Check out device project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out pinned framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - name: Check out pinned Adreno740 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          path: .work/Adreno740
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Validate macOS profile and source locks
+        run: python3 tools/ci_kernel.py configure
+      - name: Exercise USB protocol and boot checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check_usb_cdc_protocol.py
+          python3 scripts/check_usb_cdc_hardware.py
+          python3 scripts/check_usb_cdc_transport.py
+          python3 scripts/check_boot_mark_names.py
+      - name: Exercise battery codec and USB-C port manager
+        run: |
+          python3 scripts/check-tb710fu-power-host.py
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "$RUNNER_TEMP/tb710fu-ucsi-test"
+          "$RUNNER_TEMP/tb710fu-ucsi-test"
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Initialize pinned interface submodules
+        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+      - name: Build and verify native arm64e kernel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: python3 tools/ci_kernel.py native
+      - name: Strictly prelink native kernel from this job
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_kernel.py prelink
+      - name: Verify fileset with production DarwinBoot parser
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho"
+          python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
+      # Verification only: do not upload or cache kernel/system binaries.
