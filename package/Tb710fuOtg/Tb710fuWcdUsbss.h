@@ -187,7 +187,7 @@ static bool i2cReadByte(const GpioSession &s, uint8_t &out, bool sendAck) {
         IODelay(5);
         if (!sclHigh(s)) return false;
         IODelay(3);
-        val = static_cast<uint8_t>((val << 1) | (sdaIn(s) ? 1u : 0u));
+        val = static_cast<uint8_t>((static_cast<uint32_t>(val) << 1u) | (sdaIn(s) ? 1u : 0u));
         IODelay(2);
         sclLow(s);
         IODelay(2);

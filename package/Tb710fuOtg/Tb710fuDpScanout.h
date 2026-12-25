@@ -163,10 +163,10 @@ static inline bool validMdpIova(uint32_t iova) {
 }
 
 static inline bool gopProbeSettled() {
-    uint64_t sec = 0;
-    uint32_t usec = 0;
+    clock_sec_t sec = 0;
+    clock_usec_t usec = 0;
     clock_get_system_microtime(&sec, &usec);
-    return sec >= 20ULL;
+    return sec >= 20u;
 }
 
 static uint32_t currentInternalSurface(uint32_t *outStride, uint32_t *outFmt, uint32_t *outUnpack) {
