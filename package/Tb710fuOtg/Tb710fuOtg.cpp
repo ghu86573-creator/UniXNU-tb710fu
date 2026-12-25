@@ -367,6 +367,35 @@ static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
 static uint32_t gAltModeMux = 0u;        // 0=none, 1=usb3, 2=dp4, 3=usb3+dp
 static uint32_t gAltModeOrient = 0xffu;  // 0=CC1 normal, 1=CC2 reverse, >=2=unknown
 static uint32_t gDpAuxActive = 0u;
+static uint32_t gAltModeReorientReq = 0u;
+static IOLock *gComboPhyLock = nullptr;
+static uint32_t gComboSupplyUsers = 0u;  // bit 0 = Usb3Phy, bit 1 = DpPhy
+
+static void ensureComboPhyLock()
+{
+    if (!gComboPhyLock) {
+        gComboPhyLock = IOLockAlloc();
+    }
+}
+
+static bool comboSupplyRetainLocked(uint32_t bit)
+{
+    if ((gComboSupplyUsers & bit) != 0u) return true;
+    if (gComboSupplyUsers == 0u) {
+        if (!tb710fu_cdc_usb3_supply || !tb710fu_cdc_usb3_supply(1)) return false;
+    }
+    gComboSupplyUsers |= bit;
+    return true;
+}
+
+static void comboSupplyReleaseLocked(uint32_t bit)
+{
+    if ((gComboSupplyUsers & bit) == 0u) return;
+    gComboSupplyUsers &= ~bit;
+    if (gComboSupplyUsers == 0u && tb710fu_cdc_usb3_supply) {
+        (void)tb710fu_cdc_usb3_supply(0);
+    }
+}
 
 #include "Tb710fuWcdUsbss.h"
 #include "Tb710fuUsb3Phy.h"
@@ -544,18 +573,20 @@ bool switchDwc3Role(bool host)
         }
     }
 
-    // Set PRTCAPDIR (1=Host, 2=Device) per mainline Linux dwc3 on SM8650
+    // Set PRTCAPDIR (1=Host, 2=Device) + DSBLCLKGTNG (bit 0 per SM8650 snps,disable-clk-gating)
     // Set GSBUSCFG0[31:16] = 0xbbbb (cacheable AXI reqinfo for dma-coherent Host DMA).
     if (host) {
-        *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12);
+        *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12) | 1u;
         barrier();
         gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u; // GSBUSCFG0: coherent AXI reqinfo
         gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14) | kSparseControl; // GUCTL: HSTINAUTORETRY | SPRSCTRLTRANSEN
         if (ip == 0x3331u) {
             // Lenovo SM8650 dwc3-msm errata for DWC_usb31 >= 1.80a (0x3139302a):
             // GUCTL1[23:21]=1 (IP_GAP_ADD_ON for eUSB2 repeater + WCD9395 + USB2 Hub turnaround),
+            // GUCTL1[17]=1 (PARKMODE_DISABLE_HS), GUCTL1[10]=1 (DIS_L1_PROHIBIT_CM / snps,dis-sending-cm-l1-quirk),
             // GUCTL1[8]=1 (RESUME_OPMODE_HS_HOST), GUCTL3[16]=1 (split/retry erratum).
-            gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) | (1u << 21) | (1u << 8);
+            gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) |
+                                (1u << 21) | (1u << 17) | (1u << 10) | (1u << 8);
             gbl.va[0x60c / 4] = gbl.va[0x60c / 4] | (1u << 16);
         }
         barrier();
@@ -1306,6 +1337,14 @@ static OtgRole enterHostMode()
     }
     gOtgStage = 13;
 
+    // Wait briefly (up to 320 ms) for PMIC GLINK AltMode notification if UCSI arrived first,
+    // so Usb3Phy latches the true CC orientation (CC1 vs CC2) and USB3+DP combo mode on Type-C docks.
+    for (unsigned w = 0; w < 32u; ++w) {
+        if (__atomic_load_n(&gAltModeOrient, __ATOMIC_ACQUIRE) <= 1u || gCableDetached) break;
+        IOSleep(10);
+    }
+    __atomic_store_n(&gAltModeReorientReq, 0u, __ATOMIC_RELEASE);
+
     // DWC3 core soft reset + Host mode
     if (!switchDwc3Role(true)) {
         return hostStartFailed(-13, true, true);
@@ -1384,10 +1423,12 @@ static OtgRole enterHostMode()
                     gbl.va[kLinkControl] = gbl.va[kLinkControl] | (1u << 10); // Keep 5 Gbps Gen 1 after HCRST
                 }
             }
+            gbl.va[0x110 / 4] = gbl.va[0x110 / 4] | 1u; // Keep GCTL.DSBLCLKGTNG set after HCRST
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
             gbl.va[0x12c / 4] = guctlBefore | (1u << 14) | kSparseControl;
             if ((gbl.va[0x120 / 4] >> 16) == 0x3331u) {
-                gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) | (1u << 21) | (1u << 8);
+                gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) |
+                                    (1u << 21) | (1u << 17) | (1u << 10) | (1u << 8);
                 gbl.va[0x60c / 4] = gbl.va[0x60c / 4] | (1u << 16);
             }
             barrier();
@@ -1595,6 +1636,16 @@ static void otgWorker(void *, wait_result_t)
                     const uint32_t cap = gXhciRegs.va[0] & 0xffu;
                     const volatile uint32_t *op = gXhciRegs.va + cap / 4;
                     const uint32_t p1 = op[0x400 / 4], p2 = op[0x410 / 4];
+                    if (__atomic_exchange_n(&gAltModeReorientReq, 0u, __ATOMIC_ACQ_REL) != 0u &&
+                        !gCableDetached && (p2 & 1u) == 0u) {
+                        const uint32_t amOri = __atomic_load_n(&gAltModeOrient, __ATOMIC_ACQUIRE);
+                        const uint32_t amMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
+                        if (amOri <= 1u && (amMux == 1u || amMux == 3u)) {
+                            IOLockUnlock(gRoleLock);
+                            Usb3Phy::reorientIfDisconnected(amOri == 1u, amMux == 3u);
+                            IOLockLock(gRoleLock);
+                        }
+                    }
                     if (idleSuperSpeedHost(gCableDetached, p1, p2)) {
                         if (++idleSamples >= 2) {
                             printf("TB710FU OTG: unplugged, releasing USB3 lane selection\n");
@@ -1757,6 +1808,7 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
     if (connected == 0) {
         __atomic_store_n(&gAltModeMux, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gAltModeOrient, 0xffu, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAltModeReorientReq, 0u, __ATOMIC_RELEASE);
         if (DpCtrl::gDp.started && DpCtrl::gDp.lock) {
             IOLockLock(DpCtrl::gDp.lock);
             if (DpCtrl::gDp.muxCtrl != 0u || DpCtrl::gDp.svid != 0u || DpCtrl::gDp.hpdState != 0u) {
@@ -1791,6 +1843,15 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
 {
     __atomic_store_n(&gAltModeMux, static_cast<uint32_t>(mux_ctrl), __ATOMIC_RELEASE);
     __atomic_store_n(&gAltModeOrient, static_cast<uint32_t>(orientation), __ATOMIC_RELEASE);
+    if (orientation <= 1u && (mux_ctrl == 1u || mux_ctrl == 3u) &&
+        Usb3Phy::state.ready && Usb3Phy::state.reverse != (orientation == 1u)) {
+        __atomic_store_n(&gAltModeReorientReq, 1u, __ATOMIC_RELEASE);
+        if (gRoleLock) {
+            IOLockLock(gRoleLock);
+            IOLockWakeup(gRoleLock, &gRoleWanted, false);
+            IOLockUnlock(gRoleLock);
+        }
+    }
     if (gOtgMode == 1 && gRoleLock && mux_ctrl == 3u) {
         IOLockLock(gRoleLock);
         if (gRoleWanted != kRoleBlocked && gRoleWanted != kRoleHost) {
@@ -1896,6 +1957,7 @@ extern "C" void tb710fu_otg_start(void)
         }
     }
 
+    ensureComboPhyLock();
     gRoleLock = IOLockAlloc();
     registerUsb3Control();
     DpCtrl::start();

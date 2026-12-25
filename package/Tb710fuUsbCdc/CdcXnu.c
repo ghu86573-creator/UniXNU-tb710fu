@@ -2218,7 +2218,7 @@ int tb710fu_cdc_yield_to_host(void)
 
 int tb710fu_cdc_usb3_supply(int enable)
 {
-    if (!__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE) || !gCdc.rsc ||
+    if (!__atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE) || !gCdc.rsc ||
         !gUsb3LdoAddress || !tb710fu_rpmh_irq_update) return 0;
     const struct tb710fu_cdc_rsc_layout layout =
         tb710fu_cdc_rsc_layout(cdc_read(gCdc.rsc, 0));
@@ -2231,7 +2231,7 @@ int tb710fu_cdc_usb3_supply(int enable)
     int ok = previous != UINT32_MAX &&
         tb710fu_rpmh_irq_update(gCdc.rsc + irq_offset, mask, mask) != UINT32_MAX;
     const uint32_t addresses[] = {gUsb3LdoAddress + 8u, gUsb3LdoAddress, gUsb3LdoAddress + 4u};
-    const uint32_t values[] = {7u, 880u, enable ? 1u : 0u};
+    const uint32_t values[] = {7u, 912u, enable ? 1u : 0u};
     if (ok) {
         const unsigned first = enable ? 0u : 2u;
         ok = cdc_rpmh_issue(&gCdc, &layout, addresses + first, values + first,

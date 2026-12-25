@@ -104,9 +104,8 @@ static bool setAuxSource(uint32_t configuration)
 
 static bool orientation(bool &reverse)
 {
-    const uint32_t amMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
     const uint32_t amOri = __atomic_load_n(&gAltModeOrient, __ATOMIC_ACQUIRE);
-    if (amMux != 0u && amOri <= 1u) {
+    if (amOri <= 1u) {
         reverse = (amOri == 1u);
         return true;
     }
@@ -121,7 +120,7 @@ static bool orientation(bool &reverse)
     return true;
 }
 
-static void stop()
+static void stopLocked()
 {
     const bool dpActive = __atomic_load_n(&gDpAuxActive, __ATOMIC_ACQUIRE) != 0u;
     if (state.started) {
@@ -154,24 +153,35 @@ static void stop()
     unmapMmio(state.phy);
     unmapMmio(state.domain);
     unmapMmio(state.gcc);
-    if (state.rail && !dpActive && !tb710fu_cdc_usb3_supply(0)) printf("TB710FU OTG: USB3 supply release failed\n");
+    if (state.rail) {
+        comboSupplyReleaseLocked(1u);
+        state.rail = false;
+    }
     state = {};
 }
 
-static bool fail(const char *stage)
+static void stop()
+{
+    ensureComboPhyLock();
+    if (gComboPhyLock) IOLockLock(gComboPhyLock);
+    stopLocked();
+    if (gComboPhyLock) IOLockUnlock(gComboPhyLock);
+}
+
+static bool failLocked(const char *stage)
 {
     printf("TB710FU OTG: USB3 unavailable stage=%s, retaining USB2\n", stage);
-    stop();
+    stopLocked();
     return false;
 }
 
-static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false)
+static bool startLocked(volatile uint32_t *qs, bool invertPolarity, bool combo)
 {
     if (state.ready) return true;
-    if (!tb710fu_cdc_usb3_supply || !orientation(state.reverse)) return fail("orientation");
+    if (!tb710fu_cdc_usb3_supply || !orientation(state.reverse)) return failLocked("orientation");
     if (invertPolarity) state.reverse = !state.reverse;
     if (!mapMmio(state.gcc, kGccUsb, 0x1000) || !mapMmio(state.domain, kGccPhy, 0x1000) ||
-        !mapMmio(state.phy, kQmpBase, 0x3000)) return fail("map");
+        !mapMmio(state.phy, kQmpBase, 0x3000)) return failLocked("map");
     state.power = read(state.domain, kPower);
     state.aux = read(state.gcc, kAux);
     state.commonAux = read(state.gcc, kCommonAux);
@@ -184,17 +194,17 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
            state.power, state.aux, state.commonAux, state.pipe, state.pipeSource, state.reverse ? 1u : 0u);
     if (state.power == UINT32_MAX || state.auxConfig == UINT32_MAX || state.pipeSource == UINT32_MAX ||
         state.phyReset == UINT32_MAX || state.commonReset == UINT32_MAX || state.aux == UINT32_MAX ||
-        state.commonAux == UINT32_MAX || state.pipe == UINT32_MAX) return fail("clock registers");
+        state.commonAux == UINT32_MAX || state.pipe == UINT32_MAX) return failLocked("clock registers");
     const bool dpActive = __atomic_load_n(&gDpAuxActive, __ATOMIC_ACQUIRE) != 0u;
     const bool inheritedAux = ((state.aux | state.commonAux) & 1u) != 0;
     const bool pipeRunning = (state.pipe & 0x80000001u) == 1u;
-    if (pipeRunning || (!dpActive && inheritedAux && (state.auxConfig & 0x700u))) return fail("clock ownership");
-    if (!tb710fu_cdc_usb3_supply(1)) return fail("ldog3");
+    if (pipeRunning || (!dpActive && inheritedAux && (state.auxConfig & 0x700u))) return failLocked("clock ownership");
+    if (!comboSupplyRetainLocked(1u)) return failLocked("ldog3");
     state.rail = true;
     state.domainChanged = true;
     change(state.domain, kPower, 1u, 0);
     if (!waitBits(state.domain, kPowerStatus, kPowerUpComplete, kPowerUpComplete, 200, 10))
-        return fail("GDSC");
+        return failLocked("GDSC");
     change(state.domain, kPower, 1u << 11, 1u << 11);
     state.clocksChanged = true;
     if (state.pipe & 1u) change(state.gcc, kPipe, 1, 0);
@@ -205,15 +215,15 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
         change(state.domain, kCommonReset, 1, 0);
         change(state.domain, kPhyReset, 1, 0);
     }
-    if (!inheritedAux && !setAuxSource(1)) return fail("AUX source");
+    if (!inheritedAux && !setAuxSource(1)) return failLocked("AUX source");
     change(state.gcc, kAux, 1, 1);
     change(state.gcc, kCommonAux, 1, 1);
     if (!waitBits(state.gcc, kAux, 0x80000001u, 1, 100, 10) ||
-        !waitBits(state.gcc, kCommonAux, 0x80000001u, 1, 100, 10)) return fail("AUX gates");
+        !waitBits(state.gcc, kCommonAux, 0x80000001u, 1, 100, 10)) return failLocked("AUX gates");
     change(state.gcc, kPipeSource, 3, 0);
     change(state.gcc, kPipe, 1, 1);
     IODelay(10);
-    if (!(read(state.gcc, kPipe) & 1u)) return fail("PIPE");
+    if (!(read(state.gcc, kPipe) & 1u)) return failLocked("PIPE");
     const MmioRegion &phy = state.phy;
     if (!dpActive) {
         change(phy, 0x08, 1, 1);
@@ -229,19 +239,17 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
         change(phy, 0x08, 1, 1);
         write(phy, 0x10, state.reverse ? 3u : 2u);
         write(phy, 0x00, 3u);
-        change(phy, 0x1c, 0xcu, 0);
+        change(phy, 0x1c, 0xfu, 0);
+        change(phy, 0x0c, 3, 0);
         change(phy, 0x04, 1, 0);
     }
     change(phy, kPcsPower, 1, 1);
     state.started = true;
     for (const auto &setting : kTb710fuQmpInit) write(phy, setting.offset, setting.value);
     IODelay(20);
-    // CDC uses a software PHY status override. Hand the real PIPE status
-    // through before PCS leaves reset so the controller sees the ready edge.
-    // Do not touch DWC3 core registers until a known clock is available.
     if (!selectPipeClock(qs, true)) {
         (void)selectPipeClock(qs, false);
-        return fail("PIPE selection");
+        return failLocked("PIPE selection");
     }
     change(phy, kPcsReset, 1, 0);
     change(phy, kPcsStart, 3, 3);
@@ -254,10 +262,43 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
            read(phy, 0x1c) & 0xffu, ready ? 1u : 0u);
     if (!ready || (read(phy, kPcsStart) & 3u) != 3u) {
         (void)selectPipeClock(qs, false);
-        return fail("PCS");
+        return failLocked("PCS");
     }
     state.ready = true;
     return true;
 }
 
+static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false)
+{
+    ensureComboPhyLock();
+    if (gComboPhyLock) IOLockLock(gComboPhyLock);
+    const bool ok = startLocked(qs, invertPolarity, combo);
+    if (gComboPhyLock) IOLockUnlock(gComboPhyLock);
+    return ok;
 }
+
+/* Re-latch Type-C CC orientation on QMP Combo PHY if PMIC GLINK AltMode arrives
+ * late (> 320 ms after UCSI) while SS Port 2 still has no link partner (CCS=0). */
+static void reorientIfDisconnected(bool newReverse, bool combo)
+{
+    ensureComboPhyLock();
+    if (gComboPhyLock) IOLockLock(gComboPhyLock);
+    if (state.ready && state.phy.va && state.reverse != newReverse) {
+        state.reverse = newReverse;
+        change(state.phy, kPcsReset, 1, 1);
+        change(state.phy, kPcsStart, 3, 0);
+        write(state.phy, 0x10, newReverse ? 3u : 2u);
+        write(state.phy, 0x00, combo ? 3u : 1u);
+        change(state.phy, 0x1c, combo ? 0xfu : 0xcu, 0);
+        for (const auto &setting : kTb710fuQmpInit) write(state.phy, setting.offset, setting.value);
+        IODelay(20);
+        change(state.phy, kPcsReset, 1, 0);
+        change(state.phy, kPcsStart, 3, 3);
+        (void)waitBits(state.phy, kPcsStatus, kPhyBusy, 0, 50, 200);
+        printf("TB710FU OTG: USB3 late AltMode reorient reverse=%u combo=%u pcs=%08x\n",
+               newReverse ? 1u : 0u, combo ? 1u : 0u, read(state.phy, kPcsStatus));
+    }
+    if (gComboPhyLock) IOLockUnlock(gComboPhyLock);
+}
+
+} // namespace Usb3Phy

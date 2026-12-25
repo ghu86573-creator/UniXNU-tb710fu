@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * TB710FU (SM8650) USB-C DisplayPort Alt-Mode controller driver (mdss_dp0 @ 0x0af54000).
- * Stage 1-3: PMIC GLINK AltMode reception -> QMP Combo DP PHY + DISP_CC DPTX0 clocks ->
- * MDSS DP0 AUX (DPCD + EDID) -> Link Training (CR + EQ) -> Mainlink Timing + Hardware BIST.
+ * Register sequences, clock gating safety, MSA MVID/NVID, and 32.32 fixed-point TU calculation
+ * verified 1:1 against Linux v6.10 drivers/gpu/drm/msm/dp/{dp_ctrl.c,dp_catalog.c,dp_reg.h}.
  */
 #pragma once
 
@@ -51,6 +51,7 @@ constexpr uint32_t kRegValidBoundary = 0x30u;
 constexpr uint32_t kRegValidBoundary2 = 0x34u;
 constexpr uint32_t kRegLaneMapping = 0x38u;
 constexpr uint32_t kRegMainlinkReady = 0x40u;
+constexpr uint32_t kRegMainlinkLevels = 0x44u;
 constexpr uint32_t kRegTu = 0x4cu;
 
 /* P0 stream registers (relative to kP0) */
@@ -69,6 +70,7 @@ constexpr uint32_t kRegIntfActHctl = 0x50u;
 constexpr uint32_t kRegIntfPolCtl = 0x58u;
 constexpr uint32_t kRegTpgMainCtrl = 0x60u;
 constexpr uint32_t kRegTpgVideoCfg = 0x64u;
+constexpr uint32_t kRegDscDto = 0x7cu;
 
 /* INTR_STATUS bits */
 constexpr uint32_t kIntrAuxDone = 1u << 3;
@@ -82,6 +84,12 @@ constexpr uint32_t kIntrAuxErr = 1u << 27;
 constexpr uint32_t kIntrAuxAll = kIntrAuxDone | kIntrWrongAddr | kIntrTimeout |
                                  kIntrNackDefer | kIntrWrongCnt | kIntrI2cNack |
                                  kIntrI2cDefer | kIntrAuxErr;
+
+/* MAINLINK_CTRL bits (dp_reg.h + dp_catalog.c) */
+constexpr uint32_t kMainlinkEnable = 0x00000001u;
+constexpr uint32_t kMainlinkReset  = 0x00000002u;
+constexpr uint32_t kMainlinkFlushPeriph = (3u << 23); /* DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE */
+constexpr uint32_t kMainlinkFbBoundary  = 0x02000000u; /* DP_MAINLINK_FB_BOUNDARY_SEL */
 
 struct ModeTiming {
     uint32_t pclkKhz;
@@ -119,12 +127,14 @@ struct State {
     int stage; /* 0=idle, 1=aux, 2=dpcd, 3=edid, 4=trained, 5=video/bist, <0=error */
     int lastErr;
     uint8_t dpcd[16];
-    uint8_t edid[128];
+    uint8_t edid[256];
+    uint32_t edidBytes;
     bool edidValid;
     char monitorName[16];
     ModeTiming mode;
     uint32_t trainedRateMbps;
     uint32_t trainedLanes;
+    bool trainedEnhanced;
     uint8_t swingLvl;
     uint8_t preLvl;
 };
@@ -139,16 +149,17 @@ static inline uint32_t rd(uint32_t off) { return gDp.dp.va[off / 4u]; }
 static inline void wr(uint32_t off, uint32_t v) { gDp.dp.va[off / 4u] = v; barrier(); }
 
 static void auxClearHwIrq() {
+    if (!gDp.mapped || !DpPhy::gPhy.auxClkOn) return;
     (void)rd(kAux + kRegAuxPhyIntSt);
     wr(kAux + kRegAuxPhyIntClr, 0x1fu);
     wr(kAux + kRegAuxPhyIntClr, 0x9fu);
     wr(kAux + kRegAuxPhyIntClr, 0x00u);
-    /* Ack any latched AUX bits in REG_DP_INTR_STATUS (ack bit is status bit << 1) */
     const uint32_t st = rd(kAhb + kRegIntrStatus) & kIntrAuxAll;
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 }
 
 static void auxResetAndEnable() {
+    if (!gDp.mapped || !DpPhy::gPhy.auxClkOn) return;
     wr(kAux + kRegAuxCtrl, 0x02u);
     IODelay(1100);
     wr(kAux + kRegAuxCtrl, 0x00u);
@@ -160,17 +171,17 @@ static void auxResetAndEnable() {
 
 static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf, uint32_t size,
                            bool noSendAddr, bool noSendStop) {
-    if (!gDp.mapped || size == 0u || size > 16u) return -22;
+    if (!gDp.mapped || !DpPhy::gPhy.auxClkOn || size == 0u || size > 16u) return -22;
     uint8_t hdr[4];
-    hdr[0] = (uint8_t)(((addr >> 16) & 0x0fu) | (isRead ? 0x10u : 0x00u));
-    hdr[1] = (uint8_t)((addr >> 8) & 0xffu);
-    hdr[2] = (uint8_t)(addr & 0xffu);
-    hdr[3] = (uint8_t)((size - 1u) & 0xffu);
+    hdr[0] = static_cast<uint8_t>(((addr >> 16) & 0x0fu) | (isRead ? 0x10u : 0x00u));
+    hdr[1] = static_cast<uint8_t>((addr >> 8) & 0xffu);
+    hdr[2] = static_cast<uint8_t>(addr & 0xffu);
+    hdr[3] = static_cast<uint8_t>((size - 1u) & 0xffu);
 
     const uint32_t txLen = isRead ? 0u : size;
     for (uint32_t i = 0; i < 4u + txLen; ++i) {
         const uint8_t b = (i < 4u) ? hdr[i] : buf[i - 4u];
-        uint32_t reg = ((uint32_t)b << 8) & 0xff00u;
+        uint32_t reg = (static_cast<uint32_t>(b) << 8) & 0xff00u;
         if (i == 0u) reg |= 0x80000000u; /* INDEX_WRITE, index=0 */
         wr(kAux + kRegAuxData, reg);
     }
@@ -209,18 +220,18 @@ static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf
         (void)rd(kAux + kRegAuxData);        /* discard first dummy read */
         for (uint32_t i = 0; i < size; ++i) {
             const uint32_t d = rd(kAux + kRegAuxData);
-            buf[i] = (uint8_t)((d >> 8) & 0xffu);
+            buf[i] = static_cast<uint8_t>((d >> 8) & 0xffu);
         }
     }
-    return (int)size;
+    return static_cast<int>(size);
 }
 
 static int auxDpcdRead(uint32_t addr, uint8_t *buf, uint32_t size) {
-    for (int retry = 0; retry < 7; ++retry) {
+    for (int retry = 0; retry < 12; ++retry) {
         const int rc = auxTransferOnce(true, true, addr, buf, size, false, false);
         if (rc >= 0) return rc;
         if (rc != -11 && rc != -60) return rc;
-        IODelay(1000);
+        IODelay(600);
     }
     return -11;
 }
@@ -229,19 +240,20 @@ static int auxDpcdWrite(uint32_t addr, const uint8_t *buf, uint32_t size) {
     uint8_t tmp[16];
     if (size > sizeof(tmp)) return -22;
     memcpy(tmp, buf, size);
-    for (int retry = 0; retry < 7; ++retry) {
+    for (int retry = 0; retry < 12; ++retry) {
         const int rc = auxTransferOnce(true, false, addr, tmp, size, false, false);
         if (rc >= 0) return rc;
         if (rc != -11 && rc != -60) return rc;
-        IODelay(1000);
+        IODelay(600);
     }
     return -11;
 }
 
-static bool readEdidBlock0(uint8_t out[128]) {
+static bool readEdidBlocks(uint8_t out[256], uint32_t &outBytes) {
+    outBytes = 0u;
     uint8_t offset = 0u;
     int rc = -1;
-    for (int retry = 0; retry < 7; ++retry) {
+    for (int retry = 0; retry < 8; ++retry) {
         rc = auxTransferOnce(false, false, 0x50u, &offset, 1u, false, true);
         if (rc >= 0) break;
         IODelay(1000);
@@ -250,7 +262,7 @@ static bool readEdidBlock0(uint8_t out[128]) {
     for (uint32_t pos = 0; pos < 128u; pos += 16u) {
         const bool last = (pos + 16u >= 128u);
         rc = -1;
-        for (int retry = 0; retry < 7; ++retry) {
+        for (int retry = 0; retry < 8; ++retry) {
             rc = auxTransferOnce(false, true, 0x50u, out + pos, 16u, pos > 0u, !last);
             if (rc >= 0) break;
             IODelay(1000);
@@ -259,48 +271,158 @@ static bool readEdidBlock0(uint8_t out[128]) {
     }
     static constexpr uint8_t kHdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
     if (memcmp(out, kHdr, 8) != 0) return false;
-    uint8_t sum = 0;
-    for (int i = 0; i < 128; ++i) sum = (uint8_t)(sum + out[i]);
-    return sum == 0u;
+    uint8_t sum0 = 0;
+    for (int i = 0; i < 128; ++i) sum0 = static_cast<uint8_t>(sum0 + out[i]);
+    if (sum0 != 0u) return false;
+    outBytes = 128u;
+
+    /* Read CEA-861 Extension Block 1 (bytes 128..255) if advertised */
+    if (out[126] >= 1u) {
+        uint8_t off128 = 128u;
+        rc = -1;
+        for (int retry = 0; retry < 6; ++retry) {
+            rc = auxTransferOnce(false, false, 0x50u, &off128, 1u, false, true);
+            if (rc >= 0) break;
+            IODelay(800);
+        }
+        if (rc >= 0) {
+            bool extOk = true;
+            for (uint32_t pos = 128u; pos < 256u; pos += 16u) {
+                const bool last = (pos + 16u >= 256u);
+                rc = -1;
+                for (int retry = 0; retry < 6; ++retry) {
+                    rc = auxTransferOnce(false, true, 0x50u, out + pos, 16u, pos > 128u, !last);
+                    if (rc >= 0) break;
+                    IODelay(800);
+                }
+                if (rc < 0) {
+                    extOk = false;
+                    break;
+                }
+            }
+            if (extOk) {
+                uint8_t sum1 = 0;
+                for (int i = 128; i < 256; ++i) sum1 = static_cast<uint8_t>(sum1 + out[i]);
+                if (sum1 == 0u) outBytes = 256u;
+            }
+        }
+    }
+    return true;
 }
 
-static void parseEdid(const uint8_t e[128], ModeTiming &m, char nameOut[16]) {
-    memset(&m, 0, sizeof(m));
-    strlcpy(nameOut, "DP-Monitor", 16);
+static ModeTiming makeStandard1080p60() {
+    ModeTiming m = {};
+    m.pclkKhz = 148500u;
+    m.hActive = 1920u; m.hBlank = 280u; m.hFront = 88u; m.hSync = 44u;
+    m.vActive = 1080u; m.vBlank = 45u;  m.vFront = 4u;  m.vSync = 5u;
+    m.refreshHz = 60u;
+    m.hSyncNeg = false; m.vSyncNeg = false;
+    m.valid = true;
+    return m;
+}
 
-    /* Monitor name descriptor in bytes 54..125 */
-    for (int off = 54; off <= 108; off += 18) {
-        if (e[off] == 0 && e[off + 1] == 0 && e[off + 2] == 0 && e[off + 3] == 0xfc) {
-            int j = 0;
-            for (int k = 0; k < 13 && j < 15; ++k) {
-                char c = (char)e[off + 5 + k];
-                if (c == '\n' || c == '\r' || c == '\0') break;
-                if (c >= 32 && c < 127) nameOut[j++] = c;
+static ModeTiming makeStandard720p60() {
+    ModeTiming m = {};
+    m.pclkKhz = 74250u;
+    m.hActive = 1280u; m.hBlank = 370u; m.hFront = 110u; m.hSync = 40u;
+    m.vActive = 720u;  m.vBlank = 30u;  m.vFront = 5u;   m.vSync = 5u;
+    m.refreshHz = 60u;
+    m.hSyncNeg = false; m.vSyncNeg = false;
+    m.valid = true;
+    return m;
+}
+
+static bool parseDtdAt(const uint8_t *d, ModeTiming &m) {
+    memset(&m, 0, sizeof(m));
+    const uint32_t pclk10k = static_cast<uint32_t>(d[0]) | (static_cast<uint32_t>(d[1]) << 8);
+    if (pclk10k == 0u) return false;
+    if ((d[17] & 0x80u) != 0u) return false; /* skip interlaced DTDs */
+    m.pclkKhz = pclk10k * 10u;
+    m.hActive = static_cast<uint32_t>(d[2]) | ((static_cast<uint32_t>(d[4]) & 0xf0u) << 4);
+    m.hBlank  = static_cast<uint32_t>(d[3]) | ((static_cast<uint32_t>(d[4]) & 0x0fu) << 8);
+    m.vActive = static_cast<uint32_t>(d[5]) | ((static_cast<uint32_t>(d[7]) & 0xf0u) << 4);
+    m.vBlank  = static_cast<uint32_t>(d[6]) | ((static_cast<uint32_t>(d[7]) & 0x0fu) << 8);
+    m.hFront  = static_cast<uint32_t>(d[8]) | ((static_cast<uint32_t>(d[11]) & 0xc0u) << 2);
+    m.hSync   = static_cast<uint32_t>(d[9]) | ((static_cast<uint32_t>(d[11]) & 0x30u) << 4);
+    m.vFront  = (static_cast<uint32_t>(d[10]) >> 4) | ((static_cast<uint32_t>(d[11]) & 0x0cu) << 2);
+    m.vSync   = (static_cast<uint32_t>(d[10]) & 0x0fu) | ((static_cast<uint32_t>(d[11]) & 0x03u) << 4);
+    m.hSyncNeg = (d[17] & 0x02u) == 0u;
+    m.vSyncNeg = (d[17] & 0x04u) == 0u;
+    const uint64_t totalPx = static_cast<uint64_t>(m.hActive + m.hBlank) *
+                             static_cast<uint64_t>(m.vActive + m.vBlank);
+    if (m.hActive < 640u || m.vActive < 480u || m.hSync == 0u || m.vSync == 0u ||
+        m.hBlank <= m.hFront + m.hSync || m.vBlank <= m.vFront + m.vSync || totalPx == 0u) {
+        return false;
+    }
+    m.refreshHz = static_cast<uint32_t>((static_cast<uint64_t>(m.pclkKhz) * 1000ULL + totalPx / 2ULL) / totalPx);
+    m.valid = (m.refreshHz >= 24u && m.refreshHz <= 144u);
+    return m.valid;
+}
+
+/* Select the highest-resolution EDID timing that fits both SM8650 single Layer Mixer LM_4
+ * (hActive <= 2560) and the trained/available DP link pixel clock budget (maxPclkKhz). */
+static void selectBestMode(const uint8_t *e, uint32_t edidBytes, uint32_t maxPclkKhz,
+                           ModeTiming &outMode, char nameOut[16]) {
+    strlcpy(nameOut, "DP-Monitor", 16);
+    if (edidBytes >= 128u) {
+        for (int off = 54; off <= 108; off += 18) {
+            if (e[off] == 0 && e[off + 1] == 0 && e[off + 2] == 0 && e[off + 3] == 0xfc) {
+                int j = 0;
+                for (int k = 0; k < 13 && j < 15; ++k) {
+                    const char c = static_cast<char>(e[off + 5 + k]);
+                    if (c == '\n' || c == '\r' || c == '\0') break;
+                    if (c >= 32 && c < 127) nameOut[j++] = c;
+                }
+                while (j > 0 && nameOut[j - 1] == ' ') --j;
+                if (j > 0) nameOut[j] = '\0';
             }
-            while (j > 0 && nameOut[j - 1] == ' ') --j;
-            if (j > 0) nameOut[j] = '\0';
         }
     }
 
-    /* First Detailed Timing Descriptor at byte 54 */
-    const uint32_t pclk10k = (uint32_t)e[54] | ((uint32_t)e[55] << 8);
-    if (pclk10k > 0u) {
-        m.pclkKhz = pclk10k * 10u;
-        m.hActive = (uint32_t)e[56] | (((uint32_t)e[58] & 0xf0u) << 4);
-        m.hBlank = (uint32_t)e[57] | (((uint32_t)e[58] & 0x0fu) << 8);
-        m.vActive = (uint32_t)e[59] | (((uint32_t)e[61] & 0xf0u) << 4);
-        m.vBlank = (uint32_t)e[60] | (((uint32_t)e[61] & 0x0fu) << 8);
-        m.hFront = (uint32_t)e[62] | (((uint32_t)e[65] & 0xc0u) << 2);
-        m.hSync = (uint32_t)e[63] | (((uint32_t)e[65] & 0x30u) << 4);
-        m.vFront = ((uint32_t)e[64] >> 4) | (((uint32_t)e[65] & 0x0cu) << 2);
-        m.vSync = ((uint32_t)e[64] & 0x0fu) | (((uint32_t)e[65] & 0x03u) << 4);
-        m.hSyncNeg = (e[71] & 0x02u) == 0u;
-        m.vSyncNeg = (e[71] & 0x04u) == 0u;
-        const uint64_t totalPx = (uint64_t)(m.hActive + m.hBlank) * (uint64_t)(m.vActive + m.vBlank);
-        if (m.hActive >= 640u && m.vActive >= 480u && totalPx > 0u) {
-            m.refreshHz = (uint32_t)(((uint64_t)m.pclkKhz * 1000ULL + totalPx / 2ULL) / totalPx);
-            m.valid = true;
+    ModeTiming best = {};
+    uint64_t bestScore = 0ULL;
+    auto consider = [&](const ModeTiming &cand, bool preferred) {
+        if (!cand.valid || cand.hActive > 2560u || cand.pclkKhz > maxPclkKhz) return;
+        /* Prefer higher pixel resolution, and prefer 50..65 Hz standard refresh */
+        uint64_t score = static_cast<uint64_t>(cand.hActive) * static_cast<uint64_t>(cand.vActive);
+        if (cand.refreshHz >= 50u && cand.refreshHz <= 65u) score += 500000ULL;
+        if (preferred) score += 250000ULL;
+        if (score > bestScore) {
+            bestScore = score;
+            best = cand;
         }
+    };
+
+    if (edidBytes >= 128u) {
+        for (int off = 54; off <= 108; off += 18) {
+            ModeTiming dtd = {};
+            if (parseDtdAt(e + off, dtd)) {
+                consider(dtd, off == 54);
+            }
+        }
+    }
+    if (edidBytes >= 256u && e[128] == 0x02u) {
+        const uint8_t dtdStart = e[130];
+        if (dtdStart >= 4u && dtdStart <= 110u) {
+            for (uint32_t off = 128u + dtdStart; off + 18u <= 255u; off += 18u) {
+                ModeTiming dtd = {};
+                if (parseDtdAt(e + off, dtd)) {
+                    consider(dtd, false);
+                }
+            }
+        }
+    }
+
+    if (best.valid) {
+        outMode = best;
+        return;
+    }
+    /* Every DP / HDMI 1080p/2K/4K display supports CEA-861 VIC 16 (1080p60) or VIC 4 (720p60) */
+    const ModeTiming m1080 = makeStandard1080p60();
+    if (m1080.pclkKhz <= maxPclkKhz) {
+        outMode = m1080;
+    } else {
+        outMode = makeStandard720p60();
     }
 }
 
@@ -330,58 +452,86 @@ static void extractAdjust(const uint8_t st[6], uint32_t lanes, uint8_t &vOut, ui
         if (lv > v) v = lv;
         if (lp > p) p = lp;
     }
-    if (v + p > 3u) p = (uint8_t)(3u - v);
+    if (v + p > 3u) p = static_cast<uint8_t>(3u - v);
     vOut = v;
     pOut = p;
 }
 
-static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool enhanced, bool tps3) {
-    if (!DpPhy::configureLink(linkRateMbps, lanes, reverse)) {
+static inline uint32_t buildConfigCtrl(uint32_t lanes, bool enhanced, bool assr) {
+    /* Matches dp_ctrl_config_ctrl() in drivers/gpu/drm/msm/dp/dp_ctrl.c:
+     * LSCLK_DIV = 1/4 LCLK (2 << 13), 8 BPC (1 << 8), NUM_OF_LANES ((lanes-1) << 4),
+     * ENHANCED_FRAMING (0x40), P_INTERLACED progressive (0x04), STATIC_CN (0x02), SYNC_CLK (0x01) */
+    uint32_t cfg = (2u << 13) | (1u << 8) | ((lanes - 1u) << 4) | 0x07u;
+    if (enhanced) cfg |= 0x40u;
+    if (assr) cfg |= 0x400u;
+    return cfg;
+}
+
+static void setPatternStateBit(uint32_t stateBit) {
+    const uint32_t hwBit = 1u << (stateBit - 1u);
+    wr(kLink + kRegStateCtrl, hwBit);
+    const uint32_t readyMask = hwBit << 3;
+    for (unsigned i = 0; i < 100u; ++i) {
+        if ((rd(kLink + kRegMainlinkReady) & readyMask) != 0u) break;
+        IODelay(20);
+    }
+}
+
+static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool dpOnly4Lane,
+                      bool enhanced, bool tps3, bool tps4, bool downspread) {
+    if (!DpPhy::configureLink(linkRateMbps, lanes, reverse, dpOnly4Lane)) {
         gDp.lastErr = -101;
         return false;
     }
 
-    /* Reset & enable DP mainlink controller */
-    wr(kLink + kRegMainlinkCtrl, 0x02u);
-    IODelay(1000);
+    /* Reset & enable DP mainlink controller while link clocks are running (dp_catalog_ctrl_mainlink_ctrl) */
+    wr(kLink + kRegMainlinkCtrl, 0x00u);
+    wr(kLink + kRegMainlinkCtrl, kMainlinkReset);
+    IODelay(200);
     wr(kLink + kRegMainlinkCtrl, 0x00u);
     wr(kLink + kRegLaneMapping, 0xe4u); /* 0->0, 1->1, 2->2, 3->3 */
 
-    uint32_t cfg = ((lanes - 1u) << 4) | (1u << 8); /* 8 bpc */
-    if (enhanced) cfg |= 0x40u;
+    const uint32_t cfg = buildConfigCtrl(lanes, enhanced, false);
     wr(kLink + kRegConfigCtrl, cfg);
-    wr(kLink + kRegMainlinkCtrl, 0x01u);
+    wr(kLink + kRegMainlinkCtrl, kMainlinkEnable | kMainlinkFbBoundary | kMainlinkFlushPeriph);
+    wr(kLink + kRegStateCtrl, 0x00u);
 
     /* Wake sink (SET_POWER = D0) */
     const uint8_t d0 = 0x01u;
     (void)auxDpcdWrite(0x00600u, &d0, 1u);
     IODelay(2000);
 
-    /* Write LINK_BW_SET & LANE_COUNT_SET */
+    /* Configure DP_DOWNSPREAD_CTRL (0x107) & DP_MAIN_LINK_CHANNEL_CODING_SET = ANSI_8B10B (0x108 = 0x01) */
+    const uint8_t codingCfg[2] = { static_cast<uint8_t>(downspread ? 0x10u : 0x00u), 0x01u };
+    (void)auxDpcdWrite(0x00107u, codingCfg, 2u);
+
+    /* Write LINK_BW_SET (0x100) & LANE_COUNT_SET (0x101) */
     uint8_t linkCfg[2];
-    linkCfg[0] = (uint8_t)(linkRateMbps / 270u); /* 0x06=1.62, 0x0a=2.7, 0x14=5.4, 0x1e=8.1 */
-    linkCfg[1] = (uint8_t)(lanes | (enhanced ? 0x80u : 0x00u));
+    linkCfg[0] = static_cast<uint8_t>(linkRateMbps / 270u); /* 0x06=1.62, 0x0a=2.7, 0x14=5.4 */
+    linkCfg[1] = static_cast<uint8_t>(lanes | (enhanced ? 0x80u : 0x00u));
     if (auxDpcdWrite(0x00100u, linkCfg, 2u) < 0) {
         gDp.lastErr = -102;
         return false;
     }
 
-    /* Stage 1: Clock Recovery (TPS1) */
-    wr(kLink + kRegStateCtrl, 0x01u); /* TPS1 */
+    /* Stage 1: Clock Recovery (TPS1, state_bit = 1) */
+    setPatternStateBit(1u);
     uint8_t v = 0u, p = 0u;
+    uint8_t prevV = 0xffu, sameVCnt = 0u;
     uint8_t st[6] = {};
     bool okCr = false;
-    for (int iter = 0; iter < 5; ++iter) {
+    for (int iter = 0; iter < 10; ++iter) {
         DpPhy::setSwingPre(linkRateMbps, v, p);
         uint8_t train[5];
         train[0] = 0x21u; /* SCRAMBLING_DISABLE | TPS1 */
-        const uint8_t laneByte = (uint8_t)(v | (v == 3u ? 0x04u : 0u) | (p << 3) | (p == 3u ? 0x20u : 0u));
+        const uint8_t laneByte = static_cast<uint8_t>(
+            v | (v == 3u ? 0x04u : 0u) | (p << 3) | (p == 3u ? 0x20u : 0u));
         for (uint32_t i = 0; i < lanes; ++i) train[1u + i] = laneByte;
         if (auxDpcdWrite(0x00102u, train, 1u + lanes) < 0) {
             gDp.lastErr = -103;
             return false;
         }
-        IODelay(1000);
+        IODelay(1200);
         if (auxDpcdRead(0x00202u, st, 6u) < 0) {
             gDp.lastErr = -104;
             return false;
@@ -390,23 +540,42 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
             okCr = true;
             break;
         }
+        if (v == 3u) break;
+        if (v == prevV) {
+            if (++sameVCnt >= 5u) break;
+        } else {
+            prevV = v;
+            sameVCnt = 1u;
+        }
         extractAdjust(st, lanes, v, p);
     }
     if (!okCr) {
+        const uint8_t patOff = 0x00u;
+        (void)auxDpcdWrite(0x00102u, &patOff, 1u);
+        wr(kLink + kRegStateCtrl, 0x00u);
         gDp.lastErr = -105;
         return false;
     }
 
-    /* Stage 2: Channel Equalization (TPS2 or TPS3) */
-    const uint32_t eqPatHw = (tps3 && linkRateMbps >= 5400u) ? 0x04u : 0x02u;
-    const uint8_t eqPatDpcd = (tps3 && linkRateMbps >= 5400u) ? 0x23u : 0x22u;
-    wr(kLink + kRegStateCtrl, eqPatHw);
+    /* Stage 2: Channel Equalization (TPS4 > TPS3 > TPS2 per dp_ctrl_link_train_2) */
+    uint32_t stateBit = 2u;
+    uint8_t eqPatDpcd = 0x22u; /* SCRAMBLING_DISABLE | TPS2 */
+    if (tps4 && linkRateMbps >= 5400u) {
+        stateBit = 4u;         /* DP_STATE_CTRL_LINK_TRAINING_PATTERN4 = BIT(3) */
+        eqPatDpcd = 0x07u;     /* DP_TRAINING_PATTERN_4 (TPS4 is scrambled: NO 0x20 bit!) */
+    } else if (tps3) {
+        stateBit = 3u;         /* DP_STATE_CTRL_LINK_TRAINING_PATTERN3 = BIT(2) */
+        eqPatDpcd = 0x23u;     /* SCRAMBLING_DISABLE | TPS3 */
+    }
+    setPatternStateBit(stateBit);
+
     bool okEq = false;
     for (int iter = 0; iter < 6; ++iter) {
         DpPhy::setSwingPre(linkRateMbps, v, p);
         uint8_t train[5];
         train[0] = eqPatDpcd;
-        const uint8_t laneByte = (uint8_t)(v | (v == 3u ? 0x04u : 0u) | (p << 3) | (p == 3u ? 0x20u : 0u));
+        const uint8_t laneByte = static_cast<uint8_t>(
+            v | (v == 3u ? 0x04u : 0u) | (p << 3) | (p == 3u ? 0x20u : 0u));
         for (uint32_t i = 0; i < lanes; ++i) train[1u + i] = laneByte;
         if (auxDpcdWrite(0x00102u, train, 1u + lanes) < 0) {
             gDp.lastErr = -106;
@@ -419,7 +588,7 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         }
         if (!crDone(st, lanes)) {
             gDp.lastErr = -108;
-            return false;
+            break;
         }
         if (eqDone(st, lanes)) {
             okEq = true;
@@ -428,29 +597,337 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         extractAdjust(st, lanes, v, p);
     }
     if (!okEq) {
-        gDp.lastErr = -109;
+        const uint8_t patOff = 0x00u;
+        (void)auxDpcdWrite(0x00102u, &patOff, 1u);
+        wr(kLink + kRegStateCtrl, 0x00u);
+        if (gDp.lastErr != -108) gDp.lastErr = -109;
         return false;
     }
 
-    /* End training: send normal idle / video mode */
-    const uint8_t patOff = 0x00u;
-    (void)auxDpcdWrite(0x00102u, &patOff, 1u);
-    wr(kLink + kRegStateCtrl, 0x00u);
-    wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
-
+    /* Per dp_ctrl_on_link(): keep training pattern active until pixel_clk is started in on_stream! */
     gDp.trainedRateMbps = linkRateMbps;
     gDp.trainedLanes = lanes;
+    gDp.trainedEnhanced = enhanced;
     gDp.swingLvl = v;
     gDp.preLvl = p;
     return true;
 }
 
+/* ---------------------------------------------------------------------------
+ * Qualcomm MDSS DP 32.32 fixed-point Transfer Unit (TU) calculation
+ * Exact port of _dp_ctrl_calc_tu() in drivers/gpu/drm/msm/dp/dp_ctrl.c
+ * --------------------------------------------------------------------------- */
+namespace TuCalc {
+
+static inline int64_t fpFrac(int64_t a, int64_t b) {
+    if (b == 0) return 0;
+    const bool neg = (a < 0) != (b < 0);
+    const uint64_t ua = (a < 0) ? static_cast<uint64_t>(-a) : static_cast<uint64_t>(a);
+    const uint64_t ub = (b < 0) ? static_cast<uint64_t>(-b) : static_cast<uint64_t>(b);
+    const uint64_t q = ua / ub;
+    const uint64_t r = ua % ub;
+    const uint64_t f = ((r << 32) + (ub >> 1)) / ub;
+    const int64_t res = static_cast<int64_t>((q << 32) + f);
+    return neg ? -res : res;
+}
+
+static inline int64_t fpMul(int64_t a, int64_t b) {
+    return static_cast<int64_t>((static_cast<__int128>(a) * static_cast<__int128>(b)) >> 32);
+}
+
+static inline int64_t fpDiv(int64_t a, int64_t b) {
+    if (b == 0) return 0;
+    return static_cast<int64_t>((static_cast<__int128>(a) << 32) / static_cast<__int128>(b));
+}
+
+static inline int fp2Int(int64_t a) {
+    return static_cast<int>(a >> 32);
+}
+
+static inline int fp2IntCeil(int64_t a) {
+    return (a > 0) ? static_cast<int>((a + ((1LL << 32) - 1LL)) >> 32) : static_cast<int>(a >> 32);
+}
+
+static inline int fpCompare(int64_t a, int64_t b) {
+    if (a == b) return 0;
+    return (a > b) ? 1 : 2;
+}
+
+struct Result {
+    uint32_t validBoundaryLink;
+    uint32_t delayStartLink;
+    bool boundaryModEn;
+    uint32_t validLowerBoundaryLink;
+    uint32_t upperBoundaryCount;
+    uint32_t lowerBoundaryCount;
+    uint32_t tuSizeMinus1;
+};
+
+struct Algo {
+    int64_t lclk_fp, pclk_fp, lwidth_fp, hbp_fp;
+    int nlanes, bpp;
+    uint32_t delay_start_link_extra_pixclk;
+    int extra_buffer_margin;
+    int64_t ratio_fp, original_ratio_fp;
+    int64_t err_fp, n_err_fp, n_n_err_fp;
+    int tu_size, tu_size_desired, tu_size_minus1;
+    int valid_boundary_link;
+    int64_t resulting_valid_fp, total_valid_fp, effective_valid_fp;
+    int n_tus, n_tus_per_lane, paired_tus, remainder_tus, remainder_tus_upper, remainder_tus_lower;
+    int extra_bytes, filler_size, delay_start_link;
+    int extra_pclk_cycles, extra_pclk_cycles_in_link_clk;
+    int64_t ratio_by_tu_fp, average_valid2_fp;
+    int new_valid_boundary_link, remainder_symbols_exist, n_symbols;
+    int64_t n_remainder_symbols_per_lane_fp, last_partial_tu_fp;
+    int n_tus_incl_last_incomplete_tu;
+    int extra_pclk_cycles_tmp, extra_pclk_cycles_in_link_clk_tmp, extra_required_bytes_new_tmp;
+    int filler_size_tmp, lower_filler_size_tmp, delay_start_link_tmp;
+    bool boundary_moderation_en;
+    int boundary_mod_lower_err;
+    int upper_boundary_count, lower_boundary_count, i_upper_boundary_count, i_lower_boundary_count;
+    int valid_lower_boundary_link;
+    int even_distribution_BF, even_distribution_legacy, even_distribution;
+    int min_hblank_violated;
+    int64_t delay_start_time_fp, hbp_time_fp, hactive_time_fp, diff_abs_fp;
+    int64_t ratio;
+};
+
+static void validBoundaryStep(Algo &tu) {
+    int64_t temp1_fp = fpFrac(tu.tu_size, 1);
+    int64_t temp2_fp = fpMul(tu.ratio_fp, temp1_fp);
+    tu.new_valid_boundary_link = fp2IntCeil(temp2_fp);
+
+    const int64_t temp = static_cast<int64_t>(tu.i_upper_boundary_count) * tu.new_valid_boundary_link +
+                         static_cast<int64_t>(tu.i_lower_boundary_count) * (tu.new_valid_boundary_link - 1);
+    tu.average_valid2_fp = fpFrac(temp, tu.i_upper_boundary_count + tu.i_lower_boundary_count);
+
+    temp1_fp = fpMul(tu.lwidth_fp, fpFrac(tu.bpp, 8));
+    temp2_fp = fpDiv(temp1_fp, tu.average_valid2_fp);
+    tu.n_tus = fp2Int(temp2_fp);
+    if ((static_cast<uint64_t>(temp2_fp) & 0xFFFFFFFFULL) > 0xFFFFF000ULL) tu.n_tus += 1;
+
+    temp1_fp = fpFrac(tu.n_tus, 1);
+    temp2_fp = fpMul(temp1_fp, tu.average_valid2_fp);
+    temp2_fp = fpFrac(tu.n_symbols, 1) - temp2_fp;
+    tu.n_remainder_symbols_per_lane_fp = fpDiv(temp2_fp, fpFrac(tu.nlanes, 1));
+    tu.last_partial_tu_fp = fpDiv(tu.n_remainder_symbols_per_lane_fp, fpFrac(tu.tu_size, 1));
+    tu.remainder_symbols_exist = (tu.n_remainder_symbols_per_lane_fp != 0) ? 1 : 0;
+
+    tu.n_tus_per_lane = fp2Int(fpFrac(tu.n_tus, tu.nlanes));
+    const int sumBoundary = tu.i_upper_boundary_count + tu.i_lower_boundary_count;
+    tu.paired_tus = tu.n_tus_per_lane / sumBoundary;
+    tu.remainder_tus = tu.n_tus_per_lane - tu.paired_tus * sumBoundary;
+    if ((tu.remainder_tus - tu.i_upper_boundary_count) > 0) {
+        tu.remainder_tus_upper = tu.i_upper_boundary_count;
+        tu.remainder_tus_lower = tu.remainder_tus - tu.i_upper_boundary_count;
+    } else {
+        tu.remainder_tus_upper = tu.remainder_tus;
+        tu.remainder_tus_lower = 0;
+    }
+
+    const int64_t totalTmp = static_cast<int64_t>(tu.paired_tus) * temp +
+                             static_cast<int64_t>(tu.remainder_tus_upper) * tu.new_valid_boundary_link +
+                             static_cast<int64_t>(tu.remainder_tus_lower) * (tu.new_valid_boundary_link - 1);
+    tu.total_valid_fp = fpFrac(totalTmp, 1);
+
+    if (tu.remainder_symbols_exist) {
+        temp1_fp = tu.total_valid_fp + tu.n_remainder_symbols_per_lane_fp;
+        temp2_fp = fpFrac(tu.n_tus_per_lane, 1) + tu.last_partial_tu_fp;
+        tu.effective_valid_fp = fpDiv(temp1_fp, temp2_fp);
+    } else {
+        tu.effective_valid_fp = fpDiv(tu.total_valid_fp, fpFrac(tu.n_tus_per_lane, 1));
+    }
+
+    temp2_fp = fpMul(tu.ratio_fp, fpFrac(tu.tu_size, 1));
+    tu.n_n_err_fp = tu.effective_valid_fp - temp2_fp;
+    tu.n_err_fp = tu.average_valid2_fp - temp2_fp;
+    tu.even_distribution = (tu.n_tus % tu.nlanes == 0) ? 1 : 0;
+
+    temp2_fp = fpDiv(fpMul(tu.lwidth_fp, fpFrac(tu.bpp, 8)), tu.average_valid2_fp);
+    tu.n_tus_incl_last_incomplete_tu = temp2_fp ? fp2IntCeil(temp2_fp) : 0;
+
+    int64_t temp1 = 0;
+    temp1_fp = tu.average_valid2_fp - fpMul(tu.original_ratio_fp, fpFrac(tu.tu_size, 1));
+    temp1_fp = fpMul(fpFrac(tu.n_tus_incl_last_incomplete_tu, 1), temp1_fp);
+    if (temp1_fp) temp1 = fp2IntCeil(temp1_fp);
+
+    const int64_t upLanes = static_cast<int64_t>(tu.i_upper_boundary_count) * tu.nlanes;
+    temp2_fp = fpFrac(tu.new_valid_boundary_link, 1) - fpMul(tu.original_ratio_fp, fpFrac(tu.tu_size, 1));
+    temp2_fp = fpMul(fpFrac(upLanes, 1), temp2_fp);
+    const int64_t temp2 = temp2_fp ? fp2IntCeil(temp2_fp) : 0;
+    tu.extra_required_bytes_new_tmp = static_cast<int>(temp1 + temp2);
+
+    temp1_fp = fpMul(fpFrac(tu.extra_required_bytes_new_tmp, 1), fpFrac(8, tu.bpp));
+    tu.extra_pclk_cycles_tmp = temp1_fp ? fp2IntCeil(temp1_fp) : 0;
+
+    temp1_fp = fpMul(fpFrac(tu.extra_pclk_cycles_tmp, 1), fpDiv(tu.lclk_fp, tu.pclk_fp));
+    tu.extra_pclk_cycles_in_link_clk_tmp = temp1_fp ? fp2IntCeil(temp1_fp) : 0;
+
+    tu.filler_size_tmp = tu.tu_size - tu.new_valid_boundary_link;
+    tu.lower_filler_size_tmp = tu.filler_size_tmp + 1;
+    tu.delay_start_link_tmp = tu.extra_pclk_cycles_in_link_clk_tmp +
+                              tu.lower_filler_size_tmp + tu.extra_buffer_margin;
+    tu.delay_start_time_fp = fpDiv(fpFrac(tu.delay_start_link_tmp, 1), tu.lclk_fp);
+
+    const bool cmp1 = (fpCompare(tu.n_n_err_fp, tu.diff_abs_fp) == 2);
+    const bool cmp2 = (fpCompare(tu.n_n_err_fp, tu.err_fp) == 2);
+    const bool cmp3 = (fpCompare(tu.hbp_time_fp, tu.delay_start_time_fp) != 2);
+
+    if (((tu.even_distribution == 1) ||
+         ((tu.even_distribution_BF == 0) && (tu.even_distribution_legacy == 0))) &&
+        tu.n_err_fp >= 0 && tu.n_n_err_fp >= 0 && cmp2 &&
+        (cmp1 || (tu.min_hblank_violated == 1)) &&
+        (tu.new_valid_boundary_link - 1) > 0 && cmp3 &&
+        (tu.delay_start_link_tmp <= 1023)) {
+        tu.upper_boundary_count = tu.i_upper_boundary_count;
+        tu.lower_boundary_count = tu.i_lower_boundary_count;
+        tu.err_fp = tu.n_n_err_fp;
+        tu.boundary_moderation_en = true;
+        tu.tu_size_desired = tu.tu_size;
+        tu.valid_boundary_link = tu.new_valid_boundary_link;
+        tu.even_distribution_BF = 1;
+        tu.delay_start_link = tu.delay_start_link_tmp;
+    } else if (tu.boundary_mod_lower_err == 0) {
+        if (fpCompare(tu.n_n_err_fp, tu.diff_abs_fp) == 2) {
+            tu.boundary_mod_lower_err = 1;
+        }
+    }
+}
+
+static Result compute(uint32_t linkRateMbps, uint32_t pclkKhz, uint32_t hActive,
+                      uint32_t hBlank, uint32_t nLanes) {
+    Algo tu = {};
+    /* lclk in MHz = linkRateMbps / 10 (e.g. 5400 -> 540, 2700 -> 270, 1620 -> 162) */
+    tu.lclk_fp = fpFrac(linkRateMbps / 10u, 1);
+    tu.pclk_fp = fpFrac(pclkKhz, 1000);
+    tu.lwidth_fp = fpFrac(hActive, 1);
+    tu.hbp_fp = fpFrac(hBlank, 1);
+    tu.nlanes = static_cast<int>(nLanes);
+    tu.bpp = 24;
+
+    tu.err_fp = fpFrac(1000, 1);
+    tu.extra_buffer_margin = fp2IntCeil(fpDiv(fpMul(fpFrac(4, 1), tu.lclk_fp), tu.pclk_fp));
+    tu.ratio_fp = fpDiv(fpDiv(fpMul(tu.pclk_fp, fpFrac(tu.bpp, 8)), fpFrac(tu.nlanes, 1)), tu.lclk_fp);
+    tu.original_ratio_fp = tu.ratio_fp;
+    tu.ratio = fp2Int(tu.ratio_fp);
+
+    if ((hActive % nLanes) != 0u && !tu.ratio) {
+        tu.ratio_fp = fpMul(tu.ratio_fp, fpFrac(1001, 1000));
+        tu.ratio = fp2Int(tu.ratio_fp);
+        if (tu.ratio) tu.ratio_fp = fpFrac(1, 1);
+    }
+    if (tu.ratio > 1) tu.ratio = 1;
+
+    tu.tu_size_desired = 64;
+    for (tu.tu_size = 32; tu.tu_size <= 64; ++tu.tu_size) {
+        const int64_t t2 = fpMul(tu.ratio_fp, fpFrac(tu.tu_size, 1));
+        tu.n_err_fp = fpFrac(fp2IntCeil(t2), 1) - t2;
+        if (tu.n_err_fp < tu.err_fp) {
+            tu.err_fp = tu.n_err_fp;
+            tu.tu_size_desired = tu.tu_size;
+        }
+    }
+    tu.tu_size_minus1 = tu.tu_size_desired - 1;
+    tu.valid_boundary_link = fp2IntCeil(fpMul(tu.ratio_fp, fpFrac(tu.tu_size_desired, 1)));
+    if (tu.valid_boundary_link < 1) tu.valid_boundary_link = 1;
+
+    int64_t t2 = fpDiv(fpMul(tu.lwidth_fp, fpFrac(tu.bpp, 8)), fpFrac(tu.valid_boundary_link, 1));
+    tu.n_tus = fp2Int(t2);
+    if ((static_cast<uint64_t>(t2) & 0xFFFFFFFFULL) > 0xFFFFF000ULL) tu.n_tus += 1;
+    tu.even_distribution_legacy = (tu.n_tus % tu.nlanes == 0) ? 1 : 0;
+
+    t2 = fpFrac(tu.valid_boundary_link, 1) - fpMul(tu.original_ratio_fp, fpFrac(tu.tu_size_desired, 1));
+    t2 = fpMul(fpFrac(tu.n_tus + 1, 1), t2);
+    const int tempInt = fp2Int(t2);
+    tu.extra_bytes = (tempInt && t2) ? fp2IntCeil(t2) : 0;
+
+    const int64_t t1 = fpMul(fpFrac(tu.extra_bytes, 1), fpFrac(8, tu.bpp));
+    tu.extra_pclk_cycles = (tempInt && t1) ? fp2IntCeil(t1) : fp2Int(t1);
+    const int64_t tLink = fpMul(fpFrac(tu.extra_pclk_cycles, 1), fpDiv(tu.lclk_fp, tu.pclk_fp));
+    tu.extra_pclk_cycles_in_link_clk = tLink ? fp2IntCeil(tLink) : fp2Int(tLink);
+
+    tu.filler_size = tu.tu_size_desired - tu.valid_boundary_link;
+    tu.ratio_by_tu_fp = fpMul(tu.ratio_fp, fpFrac(tu.tu_size_desired, 1));
+    tu.delay_start_link = tu.extra_pclk_cycles_in_link_clk + tu.filler_size + tu.extra_buffer_margin;
+    tu.resulting_valid_fp = fpFrac(tu.valid_boundary_link, 1);
+
+    tu.hbp_time_fp = fpDiv(tu.hbp_fp - fpFrac(4, 1), tu.pclk_fp);
+    tu.delay_start_time_fp = fpDiv(fpFrac(tu.delay_start_link, 1), tu.lclk_fp);
+    if (fpCompare(tu.hbp_time_fp, tu.delay_start_time_fp) == 2) tu.min_hblank_violated = 1;
+    tu.hactive_time_fp = fpDiv(tu.lwidth_fp, tu.pclk_fp);
+    if (fpCompare(tu.hactive_time_fp, tu.delay_start_time_fp) == 2) tu.min_hblank_violated = 1;
+    tu.delay_start_time_fp = 0;
+
+    tu.delay_start_link_extra_pixclk = 4u;
+    tu.diff_abs_fp = tu.resulting_valid_fp - tu.ratio_by_tu_fp;
+    if (!fp2Int(tu.diff_abs_fp) && tu.diff_abs_fp <= 0xffff) tu.diff_abs_fp = 0;
+    if (tu.diff_abs_fp < 0) tu.diff_abs_fp = -tu.diff_abs_fp;
+
+    tu.boundary_mod_lower_err = 0;
+    if (tu.diff_abs_fp != 0 || tu.min_hblank_violated == 1) {
+        do {
+            tu.err_fp = fpFrac(1000, 1);
+            const int64_t marginFp = fpMul(fpFrac(tu.delay_start_link_extra_pixclk, 1),
+                                           fpDiv(tu.lclk_fp, tu.pclk_fp));
+            tu.extra_buffer_margin = marginFp ? fp2IntCeil(marginFp) : 0;
+            const int64_t symFp = fpMul(tu.lwidth_fp, fpFrac(tu.bpp, 8));
+            tu.n_symbols = symFp ? fp2IntCeil(symFp) : 0;
+
+            for (tu.tu_size = 32; tu.tu_size <= 64; ++tu.tu_size) {
+                for (tu.i_upper_boundary_count = 1; tu.i_upper_boundary_count <= 15; ++tu.i_upper_boundary_count) {
+                    for (tu.i_lower_boundary_count = 1; tu.i_lower_boundary_count <= 15; ++tu.i_lower_boundary_count) {
+                        validBoundaryStep(tu);
+                    }
+                }
+            }
+            tu.delay_start_link_extra_pixclk--;
+        } while (!tu.boundary_moderation_en &&
+                 tu.boundary_mod_lower_err == 1 &&
+                 tu.delay_start_link_extra_pixclk != 0u);
+
+        if (tu.boundary_moderation_en) {
+            tu.valid_lower_boundary_link = tu.valid_boundary_link - 1;
+            tu.tu_size_minus1 = tu.tu_size_desired - 1;
+        }
+    }
+
+    if (tu.delay_start_link < 1) tu.delay_start_link = 1;
+    if (tu.delay_start_link > 1023) tu.delay_start_link = 1023;
+    if (tu.valid_boundary_link > 64) tu.valid_boundary_link = 64;
+
+    Result r = {};
+    r.validBoundaryLink = static_cast<uint32_t>(tu.valid_boundary_link);
+    r.delayStartLink = static_cast<uint32_t>(tu.delay_start_link);
+    r.boundaryModEn = tu.boundary_moderation_en;
+    r.validLowerBoundaryLink = static_cast<uint32_t>(tu.valid_lower_boundary_link);
+    r.upperBoundaryCount = static_cast<uint32_t>(tu.upper_boundary_count);
+    r.lowerBoundaryCount = static_cast<uint32_t>(tu.lower_boundary_count);
+    r.tuSizeMinus1 = static_cast<uint32_t>(tu.tu_size_minus1 & 0x3f);
+    return r;
+}
+
+} // namespace TuCalc
+
 static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enableScanout) {
-    if (!m.valid || gDp.trainedRateMbps == 0u || gDp.trainedLanes == 0u) return false;
+    if (!m.valid || gDp.trainedRateMbps == 0u || gDp.trainedLanes == 0u || !DpPhy::gPhy.linkClksOn) {
+        return false;
+    }
     if (!DpPhy::configurePixelClock(m.pclkKhz, gDp.trainedRateMbps)) {
         gDp.lastErr = -120;
         return false;
     }
+
+    /* Stop training pattern now that stream pixel clock is running (dp_ctrl_on_stream line 1998) */
+    const uint8_t patOff = 0x00u;
+    (void)auxDpcdWrite(0x00102u, &patOff, 1u);
+    wr(kLink + kRegStateCtrl, 0x00u);
+    IODelay(200);
+
+    /* Configure source params (dp_ctrl_configure_source_params) */
+    wr(kLink + kRegLaneMapping, 0xe4u);
+    wr(kLink + kRegConfigCtrl, buildConfigCtrl(gDp.trainedLanes, gDp.trainedEnhanced, false));
+    wr(kLink + kRegMainlinkLevels, 0x00000006u); /* safe_to_exit_level = 6 */
+    wr(kLink + kRegMainlinkCtrl, kMainlinkEnable | kMainlinkFbBoundary | kMainlinkFlushPeriph);
 
     const uint32_t hTotal = m.hActive + m.hBlank;
     const uint32_t vTotal = m.vActive + m.vBlank;
@@ -459,32 +936,44 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     const uint32_t hStart = m.hSync + hBack;
     const uint32_t vStart = m.vSync + vBack;
 
-    /* Program DP link MSA timing registers */
+    /* Program DP link MSA timing registers & non-widebus P0 INTF_CONFIG (dp_catalog_panel_timing_cfg) */
     wr(kLink + kRegTotalHorVer, hTotal | (vTotal << 16));
     wr(kLink + kRegStartHorVer, hStart | (vStart << 16));
     const uint32_t pol = (m.hSyncNeg ? 0x8000u : 0u) | (m.vSyncNeg ? 0x80000000u : 0u);
     wr(kLink + kRegSyncWidthPol, m.hSync | (m.vSync << 16) | pol);
     wr(kLink + kRegActiveHorVer, m.hActive | (m.vActive << 16));
-    wr(kLink + kRegMisc1Misc0, (1u << 5) | 0x01u); /* 8bpc RGB synchronous clock */
+    wr(kLink + kRegMisc1Misc0, (1u << 5) | 0x01u); /* 8bpc RGB, synchronous clock */
 
-    /* Software MVID / NVID (NVID = 0x8000, MVID = pclk * 0x8000 / lclk) */
-    const uint32_t lclkKhz = gDp.trainedRateMbps * 100u; /* symbol rate in kHz (Mbps * 1000 / 10) */
-    const uint32_t nvid = 0x8000u;
-    const uint32_t mvid = (uint32_t)(((uint64_t)m.pclkKhz * (uint64_t)nvid) / (uint64_t)lclkKhz);
+    /* Exact MSA MVID / NVID matching dp_catalog_ctrl_config_msa() */
+    const uint32_t pixelM = DpPhy::gPhy.pixelM & 0xffffu;
+    const uint32_t pixelN = DpPhy::gPhy.pixelN & 0xffffu;
+    uint32_t mvid = pixelM * 5u;
+    uint32_t nvid = (0xffffu & (~pixelN)) + pixelM;
+    if (nvid > 0u && nvid < 0x8000u) {
+        const uint32_t mult = 0x8000u / nvid;
+        mvid *= mult;
+        nvid *= mult;
+    }
+    if (gDp.trainedRateMbps == 5400u) nvid *= 2u;
+    else if (gDp.trainedRateMbps == 8100u) nvid *= 3u;
     wr(kLink + kRegSwMvid, mvid);
     wr(kLink + kRegSwNvid, nvid);
+    wr(kP0 + kRegDscDto, 0u);
+    wr(kP0 + kRegIntfConfig, 0u); /* wide_bus_en = 0 -> 1 pixel/clk matching INTF_0 */
 
-    /* Transfer Unit (TU = 64) & valid boundary */
-    const uint64_t bpp = 24ULL;
-    uint32_t validSym = (uint32_t)(((uint64_t)m.pclkKhz * bpp * 64ULL) /
-                                   ((uint64_t)lclkKhz * 8ULL * (uint64_t)gDp.trainedLanes));
-    if (validSym < 1u) validSym = 1u;
-    if (validSym > 63u) validSym = 63u;
-    wr(kLink + kRegTu, 64u);
-    wr(kLink + kRegValidBoundary, validSym | (validSym << 16));
-    wr(kLink + kRegValidBoundary2, 0u);
+    /* Exact Transfer Unit (TU) & Valid Boundary registers (dp_ctrl_setup_tr_unit) */
+    const TuCalc::Result tu = TuCalc::compute(gDp.trainedRateMbps, m.pclkKhz,
+                                              m.hActive, m.hBlank, gDp.trainedLanes);
+    const uint32_t vb1 = tu.validBoundaryLink | (tu.delayStartLink << 16);
+    const uint32_t vb2 = tu.boundaryModEn
+        ? (1u | (tu.validLowerBoundaryLink << 1) |
+           (tu.upperBoundaryCount << 16) | (tu.lowerBoundaryCount << 20))
+        : 0u;
+    wr(kLink + kRegValidBoundary, vb1);
+    wr(kLink + kRegTu, tu.tuSizeMinus1);
+    wr(kLink + kRegValidBoundary2, vb2);
 
-    /* Reset P0 TPG/BIST before switching output mode */
+    /* Reset P0 TPG/BIST before switching output mode (safe because pixelClkOn == true) */
     wr(kP0 + kRegTimingEngineEn, 0u);
     wr(kP0 + kRegTpgMainCtrl, 0u);
     wr(kP0 + kRegBistEnable, 0u);
@@ -492,22 +981,24 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     if (enableBist) {
         DpScanout::stop();
         gDp.scanoutActive = false;
+        const uint32_t dispVStart = ((m.vSync + vBack) * hTotal) + hStart;
+        const uint32_t dispVEnd = ((vTotal - m.vFront) * hTotal) - m.hFront - 1u;
         wr(kP0 + kRegIntfHsyncCtl, (hTotal << 16) | m.hSync);
         wr(kP0 + kRegIntfVsyncPerF0, vTotal * hTotal);
         wr(kP0 + kRegIntfVsyncPwF0, m.vSync * hTotal);
-        wr(kP0 + kRegIntfDispVStartF0, vStart * hTotal);
-        wr(kP0 + kRegIntfDispVEndF0, (vStart + m.vActive) * hTotal - 1u);
+        wr(kP0 + kRegIntfDispVStartF0, dispVStart);
+        wr(kP0 + kRegIntfDispVEndF0, dispVEnd);
         wr(kP0 + kRegIntfActVStartF0, 0u);
         wr(kP0 + kRegIntfActVEndF0, 0u);
         wr(kP0 + kRegIntfDispHctl, ((hStart + m.hActive - 1u) << 16) | hStart);
         wr(kP0 + kRegIntfActHctl, 0u);
-        wr(kP0 + kRegIntfPolCtl, (m.hSyncNeg ? 1u : 0u) | (m.vSyncNeg ? 2u : 0u));
+        wr(kP0 + kRegIntfPolCtl, 0u);
         wr(kP0 + kRegIntfConfig, 0u);
-        wr(kP0 + kRegTpgVideoCfg, 0x05u); /* BPP_8BIT | RGB */
+        wr(kP0 + kRegTpgMainCtrl, 0x100u); /* CHECKERED_RECT_PATTERN */
+        wr(kP0 + kRegTpgVideoCfg, 0x05u);  /* BPP_8BIT | RGB */
         wr(kP0 + kRegBistEnable, 0x01u);
         wr(kP0 + kRegTimingEngineEn, 0x01u);
-        wr(kP0 + kRegTpgMainCtrl, 0x100u); /* CHECKERED_RECT_PATTERN */
-        wr(kLink + kRegStateCtrl, 0x80u);  /* SEND_VIDEO */
+        wr(kLink + kRegStateCtrl, 0x80u);  /* DP_STATE_CTRL_SEND_VIDEO */
         gDp.bistActive = true;
         gDp.stage = 5;
     } else if (enableScanout) {
@@ -515,11 +1006,17 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
         if (DpScanout::start(m.hActive, m.hBlank, m.hFront, m.hSync,
                              m.vActive, m.vBlank, m.vFront, m.vSync,
                              m.hSyncNeg, m.vSyncNeg)) {
-            wr(kLink + kRegStateCtrl, 0x80u); /* SEND_VIDEO from DPU INTF_0 */
+            wr(kLink + kRegStateCtrl, 0x80u); /* DP_STATE_CTRL_SEND_VIDEO from DPU INTF_0 */
+            for (unsigned i = 0; i < 100u; ++i) {
+                if ((rd(kLink + kRegMainlinkReady) & 1u) != 0u) break;
+                IODelay(100);
+            }
+            printf("TB710FU DP: SEND_VIDEO ready=%08x mvid=0x%x nvid=0x%x tu=%u vb=0x%08x/0x%08x\n",
+                   rd(kLink + kRegMainlinkReady), mvid, nvid, tu.tuSizeMinus1 + 1u, vb1, vb2);
             gDp.scanoutActive = true;
             gDp.stage = 5;
         } else {
-            wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
+            wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE until GopDisplay settles */
             gDp.scanoutActive = false;
             gDp.stage = 4;
             gDp.lastErr = -121;
@@ -535,34 +1032,57 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     return true;
 }
 
-static void teardownDpLocked(bool releaseAuxSwitch) {
+/* Safely tear down DP stream & link WITHOUT ever writing unclocked kP0 / kLink MMIO!
+ * If fullPowerOff == false (e.g. HDMI cable unplugged from dock while dock stays connected),
+ * stops pixel & link clocks cleanly while keeping AUX ready for gentle SINK_COUNT polling. */
+static void teardownDpLocked(bool fullPowerOff) {
     DpScanout::stop();
     if (gDp.mapped) {
-        wr(kP0 + kRegTpgMainCtrl, 0u);
-        wr(kP0 + kRegTimingEngineEn, 0u);
-        wr(kP0 + kRegBistEnable, 0u);
-        wr(kLink + kRegMainlinkCtrl, 0u);
+        if (DpPhy::gPhy.pixelClkOn) {
+            wr(kP0 + kRegTpgMainCtrl, 0u);
+            wr(kP0 + kRegTimingEngineEn, 0u);
+            wr(kP0 + kRegBistEnable, 0u);
+        }
+        if (DpPhy::gPhy.linkClksOn) {
+            wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
+            IODelay(500);
+            wr(kLink + kRegStateCtrl, 0u);
+            wr(kLink + kRegMainlinkCtrl, 0u);
+            /* Per Qualcomm dp_ctrl.c: REG_DP_SW_RESET requires DP link clocks to be running! */
+            wr(kAhb + kRegSwReset, 1u);
+            IODelay(200);
+            wr(kAhb + kRegSwReset, 0u);
+        }
     }
-    DpPhy::powerOff();
-    if (releaseAuxSwitch) {
+    if (fullPowerOff) {
+        if (gDp.mapped && DpPhy::gPhy.auxClkOn) {
+            wr(kAux + kRegAuxCtrl, 0u);
+        }
+        DpPhy::powerOff();
         (void)WcdUsbss::setDpAux(false, false);
+        gDp.stage = 0;
+        gDp.lastErr = 0;
+    } else {
+        DpPhy::stopLinkAndStream();
+        if (gDp.mapped && DpPhy::gPhy.auxClkOn) {
+            auxResetAndEnable();
+        }
+        gDp.stage = 2;
+        gDp.lastErr = -61;
     }
-    gDp.stage = 0;
-    gDp.lastErr = 0;
     gDp.edidValid = false;
+    gDp.edidBytes = 0u;
     gDp.bistActive = false;
     gDp.scanoutActive = false;
-    gDp.trainedRateMbps = 0;
-    gDp.trainedLanes = 0;
+    gDp.trainedRateMbps = 0u;
+    gDp.trainedLanes = 0u;
+    gDp.trainedEnhanced = false;
 }
 
 static void runBringupLocked() {
-    /* Type-C-to-HDMI dock converters often keep PD HPD=0 until SBU1/SBU2 AUX switches
-     * in WCD9395 are closed and DP AUX biases the adapter. Start AUX whenever Alt-Mode
-     * enters DP (svid == 0xff01 && muxCtrl != 0), even while hpdState == 0. */
     const bool dpAltActive = (gDp.svid == 0xff01u && gDp.muxCtrl != 0u);
     if (!dpAltActive) {
-        if (gDp.stage != 0 || DpPhy::gPhy.auxReady) {
+        if (gDp.stage != 0 || DpPhy::gPhy.auxReady || DpPhy::gPhy.rail) {
             teardownDpLocked(true);
             printf("TB710FU DP: disconnected\n");
         }
@@ -578,78 +1098,87 @@ static void runBringupLocked() {
         gDp.mapped = true;
     }
 
+    /* Tear down any previous active mainlink/stream cleanly before retraining */
+    if (DpPhy::gPhy.linkClksOn || DpPhy::gPhy.pixelClkOn || gDp.scanoutActive || gDp.bistActive) {
+        teardownDpLocked(false);
+    }
+
     const bool reverse = (gDp.orientation == 1u);
-    /* Pin assignment C(3)/E(5) = 4 lanes DP-only; D(4)/F(6) = 2 lanes USB3+DP */
+    /* Pin assignment C(3)/E(5) or muxCtrl==2 = 4 lanes DP-only; D(4)/F(6) or muxCtrl==3 = 2 lanes USB3+DP */
     const bool dpOnly4Lane = (gDp.muxCtrl == 2u) || (gDp.pinAssignment == 3u) || (gDp.pinAssignment == 5u);
 
-    /* Route SBU1/SBU2 through WCD9395 to SM8650 DP_AUXP/DP_AUXM before AUX transactions */
+    /* Route SBU1/SBU2 through WCD9395 to SM8650 DP_AUXP/DP_AUXM (no-op if already set!) */
     (void)WcdUsbss::setDpAux(true, reverse);
 
+    const bool wasAuxReady = DpPhy::gPhy.auxReady &&
+                             (DpPhy::gPhy.reverse == reverse) &&
+                             (DpPhy::gPhy.dpOnly4Lane == dpOnly4Lane);
     if (!DpPhy::initAux(reverse, dpOnly4Lane)) {
         gDp.stage = -2;
         gDp.lastErr = -19;
         return;
     }
+
+    /* Pulse DP_PHY_CTRL reset only on fresh AUX bringup (NEVER pulse REG_DP_SW_RESET without link clocks!) */
+    if (!wasAuxReady) {
+        wr(kAhb + kRegPhyCtrl, 0x05u); /* SW_RESET | SW_RESET_PLL */
+        IODelay(1000);
+        wr(kAhb + kRegPhyCtrl, 0x00u);
+    }
     gDp.hwVersion = rd(kAhb + kRegHwVersion);
-    wr(kAhb + kRegSwReset, 1u);
-    IODelay(1000);
-    wr(kAhb + kRegSwReset, 0u);
     auxResetAndEnable();
     gDp.stage = 1;
 
     if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) < 0) {
-        /* Try opposite SBU polarity in case dock/cable flips SBU1/SBU2 relative to CC */
+        /* Try opposite SBU polarity once in case an adapter/cable flips SBU1/SBU2 relative to CC */
         (void)WcdUsbss::setDpAux(true, !reverse);
         auxResetAndEnable();
         if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) < 0) {
             (void)WcdUsbss::setDpAux(true, reverse);
+            auxResetAndEnable();
             gDp.stage = -3;
             gDp.lastErr = -60;
             return;
         }
     }
 
-    /* Set sink power state D0 (DPCD 0x00600 = 0x01) before checking downstream HDMI sink */
+    /* Set sink power state D0 (DPCD 0x00600 = 0x01) */
     const uint8_t pwrD0 = 0x01u;
     (void)auxDpcdWrite(0x00600u, &pwrD0, 1u);
     IODelay(2000);
 
-    /* If hpdState == 0 on a multiport dock, check DPCD 0x00200 SINK_COUNT so we wait cleanly
-     * when the dock is plugged in without an HDMI monitor attached yet. */
+    /* If hpdState == 0 on a multiport dock, check DPCD 0x00200 SINK_COUNT & 0x00005 DWN_STRM_PORT_PRESENT */
     uint8_t sinkCount = 0u;
-    if (gDp.hpdState == 0u && auxDpcdRead(0x00200u, &sinkCount, 1u) >= 0) {
+    if (gDp.hpdState == 0u && (gDp.dpcd[5] & 0x01u) != 0u && auxDpcdRead(0x00200u, &sinkCount, 1u) >= 0) {
         const uint8_t count = static_cast<uint8_t>((sinkCount & 0x3fu) | ((sinkCount >> 1) & 0x40u));
         if (count == 0u) {
             gDp.stage = 2;
-            gDp.lastErr = -61; /* Dock DP converter alive, waiting for HDMI monitor HPD/sink */
+            gDp.lastErr = -61; /* Dock DP bridge alive; waiting quietly for HDMI monitor hotplug */
             return;
         }
     }
     gDp.stage = 2;
 
-    gDp.edidValid = readEdidBlock0(gDp.edid);
-    if (gDp.edidValid) {
-        parseEdid(gDp.edid, gDp.mode, gDp.monitorName);
-        gDp.stage = 3;
-    } else {
-        /* Fallback safe 1080p60 CVT timing if EDID read fails */
-        memset(&gDp.mode, 0, sizeof(gDp.mode));
-        gDp.mode.pclkKhz = 148500u;
-        gDp.mode.hActive = 1920u; gDp.mode.hBlank = 280u; gDp.mode.hFront = 88u; gDp.mode.hSync = 44u;
-        gDp.mode.vActive = 1080u; gDp.mode.vBlank = 45u; gDp.mode.vFront = 4u; gDp.mode.vSync = 5u;
-        gDp.mode.refreshHz = 60u;
-        gDp.mode.valid = true;
-        strlcpy(gDp.monitorName, "Fallback1080p", sizeof(gDp.monitorName));
-    }
-
     uint32_t maxLanes = gDp.dpcd[2] & 0x1fu;
-    if (maxLanes > (dpOnly4Lane ? 4u : 2u)) maxLanes = dpOnly4Lane ? 4u : 2u;
-    if (maxLanes != 4u && maxLanes != 2u) maxLanes = 2u;
+    const uint32_t physMaxLanes = dpOnly4Lane ? 4u : 2u;
+    if (maxLanes > physMaxLanes) maxLanes = physMaxLanes;
+    if (maxLanes != 4u && maxLanes != 2u && maxLanes != 1u) maxLanes = 2u;
     const bool enhanced = (gDp.dpcd[2] & 0x80u) != 0u;
     const bool tps3 = (gDp.dpcd[2] & 0x40u) != 0u;
-    uint32_t maxRate = (uint32_t)gDp.dpcd[1] * 270u;
-    if (maxRate > 5400u) maxRate = 5400u; /* cap at HBR2 for stability */
+    const bool tps4 = (gDp.dpcd[3] & 0x80u) != 0u;
+    const bool downspread = (gDp.dpcd[3] & 0x01u) != 0u;
+
+    uint32_t maxRate = static_cast<uint32_t>(gDp.dpcd[1]) * 270u;
+    if (maxRate > 5400u) maxRate = 5400u; /* HBR2 5.4 Gbps max for rock-solid Type-C signal integrity */
     if (maxRate != 5400u && maxRate != 2700u && maxRate != 1620u) maxRate = 2700u;
+
+    /* Read EDID (Block 0 + optional CEA Block 1) */
+    gDp.edidValid = readEdidBlocks(gDp.edid, gDp.edidBytes);
+    if (gDp.edidValid) {
+        gDp.stage = 3;
+    } else {
+        strlcpy(gDp.monitorName, "Fallback1080p", sizeof(gDp.monitorName));
+    }
 
     /* Try descending link rates: maxRate -> 2700 -> 1620 */
     const uint32_t rates[3] = {maxRate, 2700u, 1620u};
@@ -657,23 +1186,48 @@ static void runBringupLocked() {
     for (int r = 0; r < 3 && !trained; ++r) {
         if (rates[r] > maxRate) continue;
         if (r > 0 && rates[r] == rates[r - 1]) continue;
-        trained = trainLink(rates[r], maxLanes, reverse, enhanced, tps3);
+        trained = trainLink(rates[r], maxLanes, reverse, dpOnly4Lane, enhanced, tps3, tps4, downspread);
+    }
+    if (!trained && maxLanes > 2u) {
+        /* Fallback to 2 lanes if 4-lane cable/adapter has marginal SuperSpeed pairs */
+        for (int r = 0; r < 3 && !trained; ++r) {
+            if (rates[r] > maxRate) continue;
+            if (r > 0 && rates[r] == rates[r - 1]) continue;
+            trained = trainLink(rates[r], 2u, reverse, dpOnly4Lane, enhanced, tps3, tps4, downspread);
+        }
     }
     if (!trained) {
+        DpPhy::stopLinkAndStream();
         gDp.stage = -4;
-        printf("TB710FU DP: link training failed err=%d (dpcd=%02x.%02x.%02x)\n",
-               gDp.lastErr, gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2]);
+        printf("TB710FU DP: link training failed err=%d (dpcd=%02x.%02x.%02x.%02x)\n",
+               gDp.lastErr, gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2], gDp.dpcd[3]);
         return;
+    }
+
+    /* Now pick the best mode guaranteed to fit within trainedLanes x trainedRateMbps @ 24bpp (95% BW cap) */
+    const uint32_t maxPclkKhz = static_cast<uint32_t>(
+        (static_cast<uint64_t>(gDp.trainedLanes) * static_cast<uint64_t>(gDp.trainedRateMbps) * 800ULL * 95ULL) /
+        (24ULL * 100ULL));
+    if (gDp.edidValid) {
+        selectBestMode(gDp.edid, gDp.edidBytes, maxPclkKhz, gDp.mode, gDp.monitorName);
+    } else {
+        gDp.mode = (148500u <= maxPclkKhz) ? makeStandard1080p60() : makeStandard720p60();
     }
 
     gDp.stage = 4;
     gDp.lastErr = 0;
-    printf("TB710FU DP: trained %ux%uMbps '%s' %ux%u@%uHz (edid=%d)\n",
+    printf("TB710FU DP: trained %ux%uMbps '%s' %ux%u@%uHz pclk=%ukHz (edid=%uB)\n",
            gDp.trainedLanes, gDp.trainedRateMbps, gDp.monitorName,
-           gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz, gDp.edidValid ? 1 : 0);
+           gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz,
+           gDp.mode.pclkKhz, gDp.edidBytes);
 
     if (gDp.bistWanted || gDp.scanoutWanted) {
         (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
+    } else {
+        const uint8_t patOff = 0x00u;
+        (void)auxDpcdWrite(0x00102u, &patOff, 1u);
+        wr(kLink + kRegStateCtrl, 0x00u);
+        wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
     }
 }
 
@@ -687,8 +1241,15 @@ static void dpWorker(void *, wait_result_t) {
                 IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
                 pollTicks = 0u;
             } else {
-                /* 16 ms tick when scanning out live frames; 500 ms poll while waiting for HDMI sink */
-                const uint32_t waitMs = gDp.scanoutActive ? 16u : 500u;
+                /* 16 ms frame sync when scanning out;
+                 * 500 ms retry ONLY while stage==4 err==-121 waiting for GopDisplay boot settle;
+                 * 2500 ms gentle non-destructive poll when dock has no HDMI monitor attached! */
+                uint32_t waitMs = 2500u;
+                if (gDp.scanoutActive) {
+                    waitMs = 16u;
+                } else if (gDp.stage == 4 && gDp.lastErr == -121 && gDp.scanoutWanted) {
+                    waitMs = 500u;
+                }
                 uint64_t deadline = 0ULL;
                 clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
                 IOLockSleepDeadline(gDp.lock, &gDp.workPending, deadline, THREAD_UNINT);
@@ -702,31 +1263,53 @@ static void dpWorker(void *, wait_result_t) {
         const bool dpAltActive = (gDp.svid == 0xff01u && gDp.muxCtrl != 0u);
 
         if (!dpAltActive) {
-            if (gDp.stage != 0 || DpPhy::gPhy.auxReady) {
+            if (gDp.stage != 0 || DpPhy::gPhy.auxReady || DpPhy::gPhy.rail) {
                 runBringupLocked();
             }
-        } else if (retrain || (explicitWork && gDp.stage < 4)) {
-            runBringupLocked();
-        } else if (gDp.stage < 4) {
-            /* Background poll for HDMI hotplug behind docks that keep PD HPD=0 */
-            runBringupLocked();
-        } else {
-            if (gDp.scanoutActive) {
-                DpScanout::syncLiveSurface();
-            }
-            if (explicitWork &&
-                (gDp.bistWanted != gDp.bistActive ||
-                 (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive))) {
+            pollTicks = 0u;
+        } else if (retrain || explicitWork) {
+            if (retrain || gDp.stage < 4) {
+                runBringupLocked();
+            } else if (gDp.bistWanted != gDp.bistActive ||
+                       (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive)) {
                 (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
             }
-            /* Every ~2s (125 * 16ms), verify downstream HDMI sink is still connected */
-            if (++pollTicks >= 125u) {
+            pollTicks = 0u;
+        } else if (gDp.stage == 2 && gDp.lastErr == -61) {
+            /* Dock DP converter is awake on AUX with no HDMI monitor plugged in yet:
+             * Read ONLY 1 byte at DPCD 0x00200 (SINK_COUNT) — zero PHY resets, zero WCD9395 touches! */
+            uint8_t sinkCnt = 0u;
+            if (auxDpcdRead(0x00200u, &sinkCnt, 1u) >= 0) {
+                const uint8_t cnt = static_cast<uint8_t>((sinkCnt & 0x3fu) | ((sinkCnt >> 1) & 0x40u));
+                if (cnt > 0u) {
+                    printf("TB710FU DP: downstream HDMI sink detected (SINK_COUNT=%u)\n", cnt);
+                    runBringupLocked();
+                }
+            }
+        } else if (gDp.stage == -3 && gDp.hpdState == 0u) {
+            /* Dock powers down its DP converter when no HDMI cable is attached:
+             * Probe 1 byte at DPCD 0x00000 gently every 2.5s without resetting QMP PHY or WCD9395. */
+            uint8_t rev = 0u;
+            if (DpPhy::gPhy.auxReady && DpPhy::gPhy.auxClkOn &&
+                auxTransferOnce(true, true, 0x00000u, &rev, 1u, false, false) >= 0 && rev != 0u) {
+                runBringupLocked();
+            }
+        } else if (gDp.stage >= 4) {
+            if (gDp.scanoutActive) {
+                DpScanout::syncLiveSurface();
+            } else if (gDp.scanoutWanted && !gDp.bistWanted && gDp.lastErr == -121) {
+                /* Retry attaching DpScanout once GopDisplay finishes probing VIG0..3 */
+                (void)configureVideoOutput(gDp.mode, false, true);
+            }
+            /* Every ~2.5s (156 * 16ms), check if downstream HDMI cable was unplugged from a dock */
+            if (gDp.scanoutActive && ++pollTicks >= 156u) {
                 pollTicks = 0u;
                 uint8_t sinkCnt = 0u;
-                if (gDp.hpdState == 0u && auxDpcdRead(0x00200u, &sinkCnt, 1u) >= 0) {
+                if (gDp.hpdState == 0u && (gDp.dpcd[5] & 0x01u) != 0u &&
+                    auxDpcdRead(0x00200u, &sinkCnt, 1u) >= 0) {
                     const uint8_t cnt = static_cast<uint8_t>((sinkCnt & 0x3fu) | ((sinkCnt >> 1) & 0x40u));
                     if (cnt == 0u) {
-                        printf("TB710FU DP: downstream HDMI sink unplugged\n");
+                        printf("TB710FU DP: downstream HDMI sink unplugged from dock\n");
                         teardownDpLocked(false);
                     }
                 }
@@ -737,19 +1320,21 @@ static void dpWorker(void *, wait_result_t) {
 }
 
 static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[448];
+    char buf[480];
     IOLockLock(gDp.lock);
     snprintf(buf, sizeof(buf),
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
-             "phy=(aux=%d pll=%d dp4=%d) dpcd=(%02x,%02x,%02x) "
-             "edid=(ok=%d name=%s mode=%ux%u@%u pclk=%ukHz) "
+             "phy=(aux=%d pll=%d linkClk=%d pixClk=%d dp4=%d) dpcd=(%02x,%02x,%02x,%02x) "
+             "edid=(ok=%d bytes=%u name=%s mode=%ux%u@%u pclk=%ukHz) "
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u fb=%ux%u)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
-             DpPhy::gPhy.auxReady ? 1 : 0, DpPhy::gPhy.pllReady ? 1 : 0, DpPhy::gPhy.dpOnly4Lane ? 1 : 0,
-             gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2],
-             gDp.edidValid ? 1 : 0, gDp.monitorName[0] ? gDp.monitorName : "none",
+             DpPhy::gPhy.auxReady ? 1 : 0, DpPhy::gPhy.pllReady ? 1 : 0,
+             DpPhy::gPhy.linkClksOn ? 1 : 0, DpPhy::gPhy.pixelClkOn ? 1 : 0,
+             DpPhy::gPhy.dpOnly4Lane ? 1 : 0,
+             gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2], gDp.dpcd[3],
+             gDp.edidValid ? 1 : 0, gDp.edidBytes, gDp.monitorName[0] ? gDp.monitorName : "none",
              gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz, gDp.mode.pclkKhz,
              gDp.trainedLanes, gDp.trainedRateMbps, gDp.swingLvl, gDp.preLvl,
              gDp.bistActive ? 1 : 0,

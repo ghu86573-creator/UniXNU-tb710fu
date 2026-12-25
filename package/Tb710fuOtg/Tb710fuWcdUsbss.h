@@ -49,6 +49,10 @@ struct State {
     bool inited;
     bool probed;
     bool present;
+    bool commonReady;
+    bool usbHostActive;
+    bool dpAuxActive;
+    bool dpAuxReverse;
     uint8_t curPage;
     bool pageValid;
 };
@@ -269,10 +273,12 @@ static void ensureInit() {
 }
 
 /* Matches Lenovo factory wcd_usbss_pd_pu_enable + wcd_usbss_standby_control_locked(0)
- * + wcd_usbss_update_reg_init common power-up sequence. */
-static bool wakeAndEnableCommonLocked(const GpioSession &s) {
+ * + wcd_usbss_update_reg_init common power-up sequence.
+ * Once awake in USB_SS_MODE_USB (0x419[4:0] == 0x05), skip re-writing charge pump / LDO / bias
+ * registers so concurrent live USB 2.0 D+/D- traffic behind a dock hub is never glitched. */
+static bool ensureCommonLocked(const GpioSession &s) {
     gWcd.pageValid = false;
-    uint8_t cntl = 0u, swEn = 0u, swSel = 0u;
+    uint8_t cntl = 0u;
     if (!readReg(s, kRegUsbSsCntl, cntl)) {
         if (!gWcd.probed) {
             gWcd.probed = true;
@@ -281,6 +287,16 @@ static bool wakeAndEnableCommonLocked(const GpioSession &s) {
         }
         return false;
     }
+    if (gWcd.commonReady && (cntl & 0x17u) == 0x05u) {
+        return true;
+    }
+
+    /* Chip cold boot or unexpected standby reset: invalidate cached switch states */
+    gWcd.commonReady = false;
+    gWcd.usbHostActive = false;
+    gWcd.dpAuxActive = false;
+
+    uint8_t swEn = 0u, swSel = 0u;
     (void)readReg(s, kRegSwSettingsEn, swEn);
     (void)readReg(s, kRegSwSelect0, swSel);
     if (!gWcd.probed) {
@@ -311,6 +327,7 @@ static bool wakeAndEnableCommonLocked(const GpioSession &s) {
     (void)updateBits(s, kRegMg1Misc,    0x24u, 0x24u);
     (void)updateBits(s, kRegMg2Misc,    0x24u, 0x24u);
     (void)updateBits(s, kRegCpldoCtl2,  0xffu, 0xffu);
+    gWcd.commonReady = true;
     return true;
 }
 
@@ -320,9 +337,13 @@ static bool setUsbHost(bool enable) {
     ensureInit();
     if (!gWcd.lock) return false;
     IOLockLock(gWcd.lock);
+    if (gWcd.commonReady && gWcd.usbHostActive == enable) {
+        IOLockUnlock(gWcd.lock);
+        return true;
+    }
     GpioSession s = {};
     bool ok = false;
-    if (openSession(s) && wakeAndEnableCommonLocked(s)) {
+    if (openSession(s) && ensureCommonLocked(s)) {
         if (enable) {
             (void)updateBits(s, kRegSwSelect1, 0x01u, 0x00u);
             /* Preserve DP_AUX bits [7:6], clear audio [1:0], route DNL->DN (1<<4) | DPR->DP (1<<2) = 0x14 */
@@ -333,6 +354,9 @@ static bool setUsbHost(bool enable) {
         } else {
             /* Keep DPR/DNL closed for peripheral CDC mode (matching factory standby_enable=0 behavior) */
             ok = updateBits(s, kRegSwSettingsEn, 0x98u, 0x98u);
+        }
+        if (ok) {
+            gWcd.usbHostActive = enable;
         }
         uint8_t enRb = 0u, selRb = 0u, eqRb = 0u;
         (void)readReg(s, kRegSwSettingsEn, enRb);
@@ -353,17 +377,25 @@ static bool setDpAux(bool enable, bool reverse) {
     ensureInit();
     if (!gWcd.lock) return false;
     IOLockLock(gWcd.lock);
+    if (gWcd.commonReady && gWcd.dpAuxActive == enable && (!enable || gWcd.dpAuxReverse == reverse)) {
+        IOLockUnlock(gWcd.lock);
+        return true;
+    }
     GpioSession s = {};
     bool ok = false;
-    if (openSession(s) && wakeAndEnableCommonLocked(s)) {
+    if (openSession(s) && ensureCommonLocked(s)) {
         if (enable) {
             (void)updateBits(s, kRegDispAuxpCtl, 0x07u, 0x01u);
             (void)updateBits(s, kRegDispAuxpThr, 0xe0u, 0xe0u);
-            /* Break-before-make on DP AUX switches per wcd_usbss_display_port_switch_update */
+            /* Break-before-make ONLY on DP AUX bits [6:5], never touching USB D+/D- bits [4:3]! */
             (void)updateBits(s, kRegSwSettingsEn, 0x60u, 0x00u);
             (void)updateBits(s, kRegSwSelect0, 0xc0u, reverse ? 0x80u : 0x40u);
             ok = updateBits(s, kRegSwSettingsEn, 0xe0u, 0xe0u);
             IODelay(50);
+            if (ok) {
+                gWcd.dpAuxActive = true;
+                gWcd.dpAuxReverse = reverse;
+            }
             uint8_t st = 0u, enRb = 0u, selRb = 0u;
             (void)readReg(s, kRegSwStatus1, st);
             (void)readReg(s, kRegSwSettingsEn, enRb);
@@ -373,6 +405,10 @@ static bool setDpAux(bool enable, bool reverse) {
         } else {
             (void)updateBits(s, kRegSwSelect0, 0xc0u, 0x00u);
             ok = updateBits(s, kRegSwSettingsEn, 0x60u, 0x00u);
+            if (ok) {
+                gWcd.dpAuxActive = false;
+                gWcd.dpAuxReverse = false;
+            }
             printf("TB710FU WCD9395: DP AUX off ok=%u\n", ok ? 1u : 0u);
         }
     }
