@@ -60,7 +60,7 @@ struct State {
     uint32_t power, aux, commonAux, pipe, pipeSource, auxConfig, phyReset, commonReset;
     uint32_t savedClock, savedExtra, savedGen1, savedLfpsTim, savedSparse;
     bool sparseControl, suspendAfterStart, guardEnumeration;
-    bool rail, domainChanged, clocksChanged, started, ready, reverse;
+    bool rail, refClk, domainChanged, clocksChanged, started, ready, reverse;
     bool linkConfigured;
 };
 
@@ -153,6 +153,10 @@ static void stopLocked()
     unmapMmio(state.phy);
     unmapMmio(state.domain);
     unmapMmio(state.gcc);
+    if (state.refClk) {
+        comboRefClkReleaseLocked(1u);
+        state.refClk = false;
+    }
     if (state.rail) {
         comboSupplyReleaseLocked(1u);
         state.rail = false;
@@ -201,6 +205,8 @@ static bool startLocked(volatile uint32_t *qs, bool invertPolarity, bool combo)
     if (pipeRunning || (!dpActive && inheritedAux && (state.auxConfig & 0x700u))) return failLocked("clock ownership");
     if (!comboSupplyRetainLocked(1u)) return failLocked("ldog3");
     state.rail = true;
+    if (!comboRefClkRetainLocked(1u)) return failLocked("tcsr_usb3_clkref");
+    state.refClk = true;
     state.domainChanged = true;
     change(state.domain, kPower, 1u, 0);
     if (!waitBits(state.domain, kPowerStatus, kPowerUpComplete, kPowerUpComplete, 200, 10))

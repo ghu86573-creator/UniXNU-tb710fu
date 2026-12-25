@@ -435,12 +435,23 @@ static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
 }
 
 // Shared Type-C Combo Dock state between Usb3Phy and DpPhy (QMP Combo PHY @ 0x088e8000).
+// TCSR_CC (0x01f40000) reference clock gates from factory tcsrcc-pineapple.ko:
+//   clock 4 = tcsr_usb2_clkref_en @ +0x000b1118 (0x01ff1118, BIT(0))
+//   clock 5 = tcsr_usb3_clkref_en @ +0x000b1108 (0x01ff1108, BIT(0)) — required by BOTH
+//             ssphy@88e8000 ("ref_clk") and qcom,dp_display@ae154000 ("core_usb_ref_clk_src")!
+constexpr uint64_t kTcsrClkRefPage   = 0x01ff1000ULL;
+constexpr uint32_t kTcsrUsb3ClkRefOff = 0x108u;
+constexpr uint32_t kTcsrUsb2ClkRefOff = 0x118u;
+
 static uint32_t gAltModeMux = 0u;        // 0=none, 1=usb3, 2=dp4, 3=usb3+dp
 static uint32_t gAltModeOrient = 0xffu;  // 0=CC1 normal, 1=CC2 reverse, >=2=unknown
 static uint32_t gDpAuxActive = 0u;
 static uint32_t gAltModeReorientReq = 0u;
 static IOLock *gComboPhyLock = nullptr;
 static uint32_t gComboSupplyUsers = 0u;  // bit 0 = Usb3Phy, bit 1 = DpPhy
+static uint32_t gComboRefClkUsers = 0u;  // bit 0 = Usb3Phy, bit 1 = DpPhy
+static uint32_t gSavedTcsrUsb3ClkRef = 0u;
+static bool gSavedTcsrUsb3Valid = false;
 
 static void ensureComboPhyLock()
 {
@@ -467,6 +478,54 @@ static void comboSupplyReleaseLocked(uint32_t bit)
         (void)tb710fu_cdc_usb3_supply(0);
     }
 }
+
+static bool comboRefClkRetainLocked(uint32_t bit)
+{
+    if ((gComboRefClkUsers & bit) != 0u) return true;
+    if (gComboRefClkUsers == 0u) {
+        MmioRegion tcsr = {};
+        if (!mapMmio(tcsr, kTcsrClkRefPage, 0x1000u)) {
+            printf("TB710FU OTG: failed to map TCSR_CC clkref page 0x01ff1000\n");
+            return false;
+        }
+        const uint32_t u3Before = tcsr.va[kTcsrUsb3ClkRefOff / 4u];
+        const uint32_t u2Before = tcsr.va[kTcsrUsb2ClkRefOff / 4u];
+        if (!gSavedTcsrUsb3Valid) {
+            gSavedTcsrUsb3ClkRef = u3Before & 1u;
+            gSavedTcsrUsb3Valid = true;
+        }
+        if ((u2Before & 1u) == 0u) {
+            tcsr.va[kTcsrUsb2ClkRefOff / 4u] = u2Before | 1u;
+            barrier();
+        }
+        tcsr.va[kTcsrUsb3ClkRefOff / 4u] = u3Before | 1u;
+        barrier();
+        IODelay(25); // BRANCH_HALT_DELAY in tcsrcc-pineapple.ko
+        const uint32_t u3After = tcsr.va[kTcsrUsb3ClkRefOff / 4u];
+        const uint32_t u2After = tcsr.va[kTcsrUsb2ClkRefOff / 4u];
+        unmapMmio(tcsr);
+        printf("TB710FU OTG: TCSR clkref usb3=%08x->%08x usb2=%08x->%08x\n",
+               u3Before, u3After, u2Before, u2After);
+    }
+    gComboRefClkUsers |= bit;
+    return true;
+}
+
+static void comboRefClkReleaseLocked(uint32_t bit)
+{
+    if ((gComboRefClkUsers & bit) == 0u) return;
+    gComboRefClkUsers &= ~bit;
+    if (gComboRefClkUsers == 0u && gSavedTcsrUsb3Valid && gSavedTcsrUsb3ClkRef == 0u) {
+        MmioRegion tcsr = {};
+        if (mapMmio(tcsr, kTcsrClkRefPage, 0x1000u)) {
+            tcsr.va[kTcsrUsb3ClkRefOff / 4u] = tcsr.va[kTcsrUsb3ClkRefOff / 4u] & ~1u;
+            barrier();
+            unmapMmio(tcsr);
+        }
+    }
+}
+
+static void otgWaitHostSettledForComboDp(bool comboDock);
 
 #include "Tb710fuWcdUsbss.h"
 #include "Tb710fuUsb3Phy.h"
@@ -676,10 +735,11 @@ bool switchDwc3Role(bool host)
         if (ip == 0x3331u) {
             // Lenovo SM8650 dwc3-msm errata for DWC_usb31 >= 1.80a (0x3139302a):
             // GUCTL1[23:21]=1 (IP_GAP_ADD_ON for eUSB2 repeater + WCD9395 + USB2 Hub turnaround),
-            // GUCTL1[17]=1 (PARKMODE_DISABLE_HS), GUCTL1[10]=1 (DIS_L1_PROHIBIT_CM / snps,dis-sending-cm-l1-quirk),
+            // GUCTL1[17]=1 (PARKMODE_DISABLE_HS), GUCTL1[15]=1 (PARKMODE_DISABLE_FSLS),
+            // GUCTL1[10]=1 (DIS_L1_PROHIBIT_CM / snps,dis-sending-cm-l1-quirk),
             // GUCTL1[8]=1 (RESUME_OPMODE_HS_HOST), GUCTL3[16]=1 (split/retry erratum).
             gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) |
-                                (1u << 21) | (1u << 17) | (1u << 10) | (1u << 8);
+                                (1u << 21) | (1u << 17) | (1u << 15) | (1u << 10) | (1u << 8);
             gbl.va[0x60c / 4] = gbl.va[0x60c / 4] | (1u << 16);
         }
         barrier();
@@ -732,6 +792,14 @@ static unsigned long tb710fu_xhci_defaultPowerState(const void *)
     return 3ul;
 }
 
+// Slot 350: getLPMExitLatencyGated(uint32_t port, tUSBLinkState state, tUSBLPMExitLatency type, uint32_t &latency)
+// SM8650 DTB mandates snps,usb2-lpm-disable + snps,dis-u1/u2-entry-quirk: reject all USB2 L1 & USB3 U1/U2 LPM.
+static IOReturn tb710fu_xhci_getLPMExitLatencyGated(void *, uint32_t, uint32_t, uint32_t, uint32_t *outLatency)
+{
+    if (outLatency) *outLatency = 0u;
+    return kIOReturnUnsupported;
+}
+
 // Slot 419: regRead64(uint64_t base, uint32_t offset) -> 2x32-bit low first
 static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
 {
@@ -742,8 +810,8 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
 }
 
 // Slot 420: regWrite32(uint64_t base, uint32_t offset, uint32_t value)
-// Enforce snps,usb2-lpm-disable (clear PORTPMSC1.HLE) and prevent USB2 Port 1 from
-// entering U3 suspend (PLS=3) during enumeration.
+// Enforce snps,usb2-lpm-disable (clear PORTPMSC1.HLE bit 16, L1 Device Slot [15:8], RWE bit 3)
+// and prevent USB2 Port 1 from entering L1 sleep (PLS=2) or U3 suspend (PLS=3).
 static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
 {
     const uint32_t pageOff = static_cast<uint32_t>((base + offset) & 0xfffu);
@@ -772,11 +840,15 @@ static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint
         // PORTPMSC2: enforce snps,dis-u1-entry-quirk / snps,dis-u2-entry-quirk (clear U1/U2 timeouts & FLA)
         value &= ~0x0001ffffu;
     } else if (pageOff == 0x424u) {
-        // PORTPMSC1: disable USB2 Hardware LPM (HLE bit 3) per SM8650 DTB snps,usb2-lpm-disable
-        value &= ~(1u << 3);
+        // PORTPMSC1 (xHCI §5.4.9.2): clear HLE (bit 16), L1 Device Slot [15:8], and RWE (bit 3)
+        value &= ~0x0001ff08u;
+    } else if (pageOff == 0x42cu) {
+        // PORTHLPMC1: keep hardware BESL LPM disabled
+        value = 0u;
     } else if (pageOff == 0x420u) {
-        // PORTSC1: block U3 suspend transitions (LWS=1, PLS=3) so transfers run in U0
-        if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
+        // PORTSC1: block both L1 sleep (PLS=2) and U3 suspend (PLS=3) transitions when LWS=1
+        const uint32_t pls = (value >> 5) & 0xfu;
+        if ((value & (1u << 16)) && (pls == 2u || pls == 3u)) {
             value &= ~((1u << 16) | (0xfu << 5));
         }
     }
@@ -931,12 +1003,13 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
     };
     installOverride(kSlotGetMetaClass, reinterpret_cast<void *>(&tb710fu_xhci_getMetaClass));
     installOverride(kSlotDefaultPowerState, reinterpret_cast<void *>(&tb710fu_xhci_defaultPowerState));
+    installOverride(kSlotGetLpmExitLatencyGated, reinterpret_cast<void *>(&tb710fu_xhci_getLPMExitLatencyGated));
     installOverride(kSlotRegRead64, reinterpret_cast<void *>(&tb710fu_xhci_regRead64));
-    installOverride(420u, reinterpret_cast<void *>(&tb710fu_xhci_regWrite32));
+    installOverride(kSlotRegWrite32, reinterpret_cast<void *>(&tb710fu_xhci_regWrite32));
     installOverride(kSlotRegWrite64, reinterpret_cast<void *>(&tb710fu_xhci_regWrite64));
 
     gXhciVtableReady = true;
-    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 5 overrides installed)\n");
+    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 6 overrides installed)\n");
     return true;
 }
 
@@ -1253,6 +1326,20 @@ static Tb710fuOtgStatus *gStatusSvc = nullptr;
 static MmioRegion gXhciRegs = {};
 static MmioRegion gGicDist = {};
 
+/* On USB3+DP Combo Dock plug-in, let enterHostMode() finish WCD9395 + repeater + Usb3Phy::start
+ * + AppleUSBXHCI bring-up before dpWorker touches WCD9395 SBU / QMP DP AUX registers. */
+static void otgWaitHostSettledForComboDp(bool comboDock)
+{
+    if (!comboDock || gOtgMode != 1u || !gRoleLock) return;
+    for (unsigned w = 0; w < 60u; ++w) {
+        IOLockLock(gRoleLock);
+        const bool settling = (!gCableDetached && gRoleWanted == kRoleHost && gRoleApplied != kRoleHost);
+        IOLockUnlock(gRoleLock);
+        if (!settling) break;
+        IOSleep(10);
+    }
+}
+
 static void pinUsbPortsOn()
 {
     static const char *const kPortClasses[2] = { "AppleUSB20XHCIPort", "AppleUSB30XHCIPort" };
@@ -1472,10 +1559,20 @@ static OtgRole enterHostMode()
         OSObject *object = gXhciMeta->alloc();
         IOService *host = OSDynamicCast(IOService, object);
         if (host && host->init() && host->attach(gHostNub)) {
+            /* Disable USB2 L1 & USB3 U1/U2 LPM policies BEFORE AppleUSBHostController::start():
+             * AppleUSB20XHCIPort::updateLPMPolicyGated writes PORTPMSC1 (0x424 HLE bit 16) via
+             * direct MMIO [this+0x400]+4 bypassing regWrite32 unless UsbHostControllerUSB2LPMPolicy
+             * on fHostController is false! */
+            host->setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
+            host->setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
+            host->setProperty("UsbHostControllerUSB4LPMPolicy", kOSBooleanFalse);
             started = host->start(gHostNub);
             if (!started) {
                 host->detach(gHostNub);
             } else {
+                host->setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
+                host->setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
+                host->setProperty("UsbHostControllerUSB4LPMPolicy", kOSBooleanFalse);
                 gHostCtrl = host;
             }
         }
@@ -1521,13 +1618,17 @@ static OtgRole enterHostMode()
             gbl.va[0x12c / 4] = guctlBefore | (1u << 14) | kSparseControl;
             if ((gbl.va[0x120 / 4] >> 16) == 0x3331u) {
                 gbl.va[0x11c / 4] = (gbl.va[0x11c / 4] & ~(7u << 21)) |
-                                    (1u << 21) | (1u << 17) | (1u << 10) | (1u << 8);
+                                    (1u << 21) | (1u << 17) | (1u << 15) | (1u << 10) | (1u << 8);
                 gbl.va[0x60c / 4] = gbl.va[0x60c / 4] | (1u << 16);
             }
             barrier();
             printf("TB710FU OTG: post-xhci errata guctl=%08x guctl1=%08x guctl3=%08x\n",
                    gbl.va[0x12c / 4], gbl.va[0x11c / 4], gbl.va[0x60c / 4]);
             volatile uint32_t *op = gXhciRegs.va + capLen / 4u;
+            // Enforce snps,usb2-lpm-disable on USB2 Port 1 post-HCRST (clear HLE bit 16, L1 slot, RWE, BESL).
+            op[0x404 / 4] = op[0x404 / 4] & ~0x0001ff08u;
+            op[0x40c / 4] = 0u;
+            barrier();
             if (Usb3Phy::state.linkConfigured) {
                 // Clear U1/U2 LPM timeouts on SS Port 2 per SM8650 snps,dis-u1/u2-entry-quirk.
                 op[0x414 / 4] = op[0x414 / 4] & ~0x0001ffffu;

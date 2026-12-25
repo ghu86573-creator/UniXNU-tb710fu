@@ -13,7 +13,7 @@ constexpr uint32_t kQmpBytes = 0x3000u;
 constexpr uint64_t kGccUsb = 0x00139000ULL;
 constexpr uint64_t kGccPhy = 0x00150000ULL;
 constexpr uint64_t kDispCcBase = 0x0af00000ULL;
-constexpr uint32_t kDispCcBytes = 0x9000u;
+constexpr uint32_t kDispCcBytes = 0xa000u;
 
 /* qmp_combo_offsets_v3 */
 constexpr uint32_t kOffCom = 0x0000u;
@@ -54,11 +54,15 @@ constexpr uint32_t kPhySpare0 = 0x0c8u;
 constexpr uint32_t kPhyAuxIntStatus = 0x0e0u;
 constexpr uint32_t kPhyStatus = 0x0e4u;
 
-/* DP_PHY_PD_CTL (dp_phy + 0x18) bits per Qualcomm QMP DP PHY v6 & msm_drm.ko dp_catalog_aux_setup_v420:
- *   0x01 = DP_PWRDN, 0x02 = PSR_PWRDN, 0x04 = AUX_PWRDN,
- *   0x08 = LANE_0_1_PWRDN, 0x10 = LANE_2_3_PWRDN, 0x20 = PLL_PWRDN, 0x40 = DP_CLAMP_EN.
- *   AUX + PLL un-clamped base value = 0x67 (missing 0x40 DP_CLAMP_EN leaves PHY clamped in power-down!). */
+/* DP_PHY_PD_CTL (dp_phy + 0x18) bits per Qualcomm QMP DP PHY v6 & msm_drm.ko (4nm-v1.1):
+ *   0x01 = DP_PWRDN, 0x02 = PSR_PWRDN (1=enter PSR power-save, 0=active mainlink/PLL!),
+ *   0x04 = AUX_PWRDN, 0x08 = LANE_0_1_PWRDN, 0x10 = LANE_2_3_PWRDN,
+ *   0x20 = PLL_PWRDN, 0x40 = DP_CLAMP_EN.
+ *   - dp_catalog_aux_setup_v420 writes 0x67 for AUX bring-up.
+ *   - dp_config_vco_rate_4nm clears PSR_PWRDN (0x02) when enabling PLL + TX lanes:
+ *     0x7d (4 lanes), 0x6d (2 lanes reverse/CC2), 0x75 (2 lanes normal/CC1). */
 constexpr uint32_t kPdCtlAuxBase   = 0x67u;
+constexpr uint32_t kPdCtlPllBase   = 0x65u;
 constexpr uint32_t kPdCtlLane01    = 0x08u;
 constexpr uint32_t kPdCtlLane23    = 0x10u;
 
@@ -91,6 +95,7 @@ constexpr uint32_t kDispCcDptx0Pixel0N = 0x8198u;
 constexpr uint32_t kDispCcDptx0Pixel0D = 0x819cu;
 constexpr uint32_t kDispCcDptx0AuxCmdRcgr = 0x81bcu;
 constexpr uint32_t kDispCcDptx0AuxCfgRcgr = 0x81c0u;
+constexpr uint32_t kDispCcMdssGdsc = 0x9000u;
 
 struct RegVal {
     uint16_t off;
@@ -163,6 +168,7 @@ struct State {
     MmioRegion qmp, gccUsb, gccPhy, dispCc;
     bool mapped;
     bool rail;
+    bool refClk;
     bool auxReady;
     bool pllReady;
     bool auxClkOn;
@@ -308,6 +314,20 @@ static bool initAuxLocked(bool reverse, bool dpOnly4Lane) {
         }
         gPhy.rail = true;
     }
+    if (!gPhy.refClk) {
+        if (!comboRefClkRetainLocked(2u)) {
+            printf("TB710FU DP: TCSR USB3/DP PHY refclk (0x01ff1108) enable failed\n");
+            return false;
+        }
+        gPhy.refClk = true;
+    }
+
+    /* Ensure DISP_CC MDSS_GDSC (0x0af09000) is powered on (dp_config_vco_rate_4nm checks bit 31 PWR_ON) */
+    const uint32_t mdssGdsc = rd(gPhy.dispCc, kDispCcMdssGdsc);
+    if ((mdssGdsc & 1u) != 0u || (mdssGdsc & (1u << 31)) == 0u) {
+        wr(gPhy.dispCc, kDispCcMdssGdsc, mdssGdsc & ~1u);
+        (void)pollMask(gPhy.dispCc, kDispCcMdssGdsc, 1u << 31, 1u << 31, 200, 10);
+    }
 
     /* Power on USB3_PHY_GDSC and enable GCC PHY AUX/COM_AUX clocks */
     const uint32_t gdsc = rd(gPhy.gccPhy, 0x18u);
@@ -400,6 +420,27 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     return ok;
 }
 
+static void setAuxCfg1(uint8_t val) {
+    ensureComboPhyLock();
+    if (gComboPhyLock) IOLockLock(gComboPhyLock);
+    if (gPhy.mapped && gPhy.auxReady) {
+        wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, val);
+    }
+    if (gComboPhyLock) IOLockUnlock(gComboPhyLock);
+}
+
+static uint32_t readMdssGdsc() {
+    return gPhy.mapped ? rd(gPhy.dispCc, kDispCcMdssGdsc) : 0u;
+}
+
+static uint32_t readAuxPhyIntStatus() {
+    return gPhy.mapped ? rd(gPhy.qmp, kOffDpPhy + kPhyAuxIntStatus) : 0u;
+}
+
+static uint32_t readDpPhyStatus() {
+    return gPhy.mapped ? rd(gPhy.qmp, kOffDpPhy + kPhyStatus) : 0u;
+}
+
 static void setSwingPreLocked(uint32_t linkRateMbps, uint32_t vLevel, uint32_t pLevel) {
     if (!gPhy.mapped) return;
     if (vLevel > 3u) vLevel = 3u;
@@ -452,9 +493,9 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
 
     setSwingPreLocked(linkRateMbps, 0u, 0u);
 
-    /* qmp_v456_configure_dp_phy + dp_catalog_ctrl_phy_lane_cfg_v420 */
+    /* dp_config_vco_rate_4nm (4nm-v1.1): clear bit 1 (PSR_PWRDN): 0x7d (4L), 0x6d (2L rev), 0x75 (2L norm) */
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg1, 0x0fu);
-    uint32_t pdCtl = kPdCtlAuxBase; /* 0x67: DP_PWRDN | PSR_PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN */
+    uint32_t pdCtl = kPdCtlPllBase; /* 0x65: DP_PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN (PSR_PWRDN=0!) */
     if (lanes == 4u || reverse) pdCtl |= kPdCtlLane01;  /* 0x08: LANE_0_1_PWRDN */
     if (lanes == 4u || !reverse) pdCtl |= kPdCtlLane23; /* 0x10: LANE_2_3_PWRDN */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, pdCtl);
@@ -641,6 +682,10 @@ static void powerOff() {
         }
         /* 2. Now it is 100% safe to power down QMP DP PHY & PLL */
         wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
+    }
+    if (gPhy.refClk) {
+        comboRefClkReleaseLocked(2u);
+        gPhy.refClk = false;
     }
     if (gPhy.rail) {
         comboSupplyReleaseLocked(2u);

@@ -27,7 +27,14 @@ constexpr uint32_t kRegClkCtrl = 0x18u;
 constexpr uint32_t kRegIntrStatus = 0x20u;
 constexpr uint32_t kRegIntrStatus2 = 0x24u;
 
-/* AUX registers (relative to kAux) */
+/* HPD & AUX registers (relative to kAux) */
+constexpr uint32_t kRegHpdCtrl = 0x00u;
+constexpr uint32_t kRegHpdIntStatus = 0x04u;
+constexpr uint32_t kRegHpdIntAck = 0x08u;
+constexpr uint32_t kRegHpdIntMask = 0x0cu;
+constexpr uint32_t kRegHpdRefTimer = 0x18u;
+constexpr uint32_t kRegHpdPlugTime = 0x1cu;
+constexpr uint32_t kRegHpdTimer = 0x20u;
 constexpr uint32_t kRegAuxCtrl = 0x30u;
 constexpr uint32_t kRegAuxData = 0x34u;
 constexpr uint32_t kRegAuxTransCtrl = 0x38u;
@@ -84,6 +91,8 @@ constexpr uint32_t kIntrAuxErr = 1u << 27;
 constexpr uint32_t kIntrAuxAll = kIntrAuxDone | kIntrWrongAddr | kIntrTimeout |
                                  kIntrNackDefer | kIntrWrongCnt | kIntrI2cNack |
                                  kIntrI2cDefer | kIntrAuxErr;
+/* ACK-only mask in REG_DP_INTR_STATUS (0x20) per dp_catalog_aux_get_irq (never set 0x24924920 MASK bits!) */
+constexpr uint32_t kIntrAckMask = 0x12492490u;
 
 /* MAINLINK_CTRL bits (dp_reg.h + dp_catalog.c) */
 constexpr uint32_t kMainlinkEnable = 0x00000001u;
@@ -152,7 +161,23 @@ static void auxClearHwIrq() {
     if (!gDp.mapped || !DpPhy::gPhy.auxClkOn) return;
     DpPhy::clearAuxHwIrq();
     const uint32_t st = rd(kAhb + kRegIntrStatus) & kIntrAuxAll;
-    if (st) wr(kAhb + kRegIntrStatus, st << 1);
+    if (st) wr(kAhb + kRegIntrStatus, (st << 1) & kIntrAckMask);
+}
+
+/* Matches dp_catalog_hpd_config_hpd() in msm_drm.ko (with INT_MASK=0 so polled HPD never storms MDSS IRQ) */
+static void dpConfigHpd(bool enable) {
+    if (!gDp.mapped || !DpPhy::gPhy.auxClkOn) return;
+    if (enable) {
+        const uint32_t ref = rd(kAux + kRegHpdRefTimer);
+        wr(kAux + kRegHpdIntAck, 0x0fu);
+        wr(kAux + kRegHpdIntMask, 0x00u);
+        wr(kAux + kRegHpdRefTimer, ref | 0x10000u);
+        wr(kAux + kRegHpdPlugTime, 0x03e800fau);
+        wr(kAux + kRegHpdTimer, 0x01f407d0u);
+        wr(kAux + kRegHpdCtrl, 0x01u);
+    } else {
+        wr(kAux + kRegHpdCtrl, 0x00u);
+    }
 }
 
 static void auxResetAndEnable() {
@@ -201,7 +226,7 @@ static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf
         IODelay(100);
     }
     wr(kAux + kRegAuxTransCtrl, ctrl & ~0x200u);
-    if (st) wr(kAhb + kRegIntrStatus, st << 1);
+    if (st) wr(kAhb + kRegIntrStatus, (st << 1) & kIntrAckMask);
 
     if (!st || (st & kIntrTimeout)) return -60;
     if (st & (kIntrAuxErr | kIntrWrongAddr | kIntrWrongCnt)) {
@@ -1055,6 +1080,7 @@ static void teardownDpLocked(bool fullPowerOff) {
     }
     if (fullPowerOff) {
         if (gDp.mapped && DpPhy::gPhy.auxClkOn) {
+            dpConfigHpd(false);
             wr(kAux + kRegAuxCtrl, 0u);
         }
         DpPhy::powerOff();
@@ -1111,6 +1137,16 @@ static void runBringupLocked() {
      * can enter 4-lane DP_ONLY (0x02) while keeping USB 2.0 Host & PD charging alive! */
     if (dpOnly4Lane && Usb3Phy::state.ready) {
         otgReleaseUsb3ForDp4Lane();
+    } else if (!dpOnly4Lane) {
+        /* On a USB3+DP Combo Dock, wait briefly for enterHostMode() to finish WCD9395 + repeater
+         * + Usb3Phy::start + AppleUSBXHCI bring-up before initializing DP AUX on QMP Combo PHY! */
+        IOLockUnlock(gDp.lock);
+        otgWaitHostSettledForComboDp(true);
+        IOLockLock(gDp.lock);
+        if (gDp.svid != 0xff01u || gDp.muxCtrl == 0u) {
+            teardownDpLocked(true);
+            return;
+        }
     }
 
     /* Route SBU1/SBU2 through WCD9395 to SM8650 DP_AUXP/DP_AUXM (no-op if already set!) */
@@ -1132,21 +1168,45 @@ static void runBringupLocked() {
         wr(kAhb + kRegPhyCtrl, 0x00u);
     }
     gDp.hwVersion = rd(kAhb + kRegHwVersion);
+    dpConfigHpd(true);
     auxResetAndEnable();
     gDp.stage = 1;
 
-    if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) < 0) {
+    /* Cycle DP_PHY_AUX_CFG1 calibration settings per msm_drm.ko dp_catalog_aux_update_cfg if initial read fails */
+    static constexpr uint8_t kAuxCfg1Cal[4] = {0x13u, 0x23u, 0x1du, 0x20u};
+    bool dpcdOk = false;
+    for (unsigned c = 0; c < 4u; ++c) {
+        if (c > 0u) {
+            DpPhy::setAuxCfg1(kAuxCfg1Cal[c]);
+            auxResetAndEnable();
+        }
+        if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) >= 0) {
+            dpcdOk = true;
+            break;
+        }
+    }
+    if (!dpcdOk) {
         /* Try opposite SBU polarity once in case an adapter/cable flips SBU1/SBU2 relative to CC */
+        DpPhy::setAuxCfg1(0x13u);
         (void)WcdUsbss::setDpAux(true, !reverse);
         auxResetAndEnable();
-        if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) < 0) {
+        if (auxDpcdRead(0x00000u, gDp.dpcd, 16u) >= 0) {
+            dpcdOk = true;
+        } else {
             (void)WcdUsbss::setDpAux(true, reverse);
             auxResetAndEnable();
             gDp.stage = -3;
             gDp.lastErr = -60;
+            printf("TB710FU DP: AUX DPCD timeout mux=%u orient=%u pin=%u hpd=%u hw=%08x gdsc=%08x hpdSt=%08x intr=%08x auxInt=%02x phySt=%02x\n",
+                   gDp.muxCtrl, gDp.orientation, gDp.pinAssignment, gDp.hpdState,
+                   gDp.hwVersion, DpPhy::readMdssGdsc(), rd(kAux + kRegHpdIntStatus),
+                   rd(kAhb + kRegIntrStatus), DpPhy::readAuxPhyIntStatus(), DpPhy::readDpPhyStatus());
             return;
         }
     }
+    printf("TB710FU DP: AUX DPCD ok rev=%02x rate=%02x lanes=%02x down=%02x port=%02x hpd=%u hpdSt=%08x gdsc=%08x\n",
+           gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2], gDp.dpcd[3], gDp.dpcd[5],
+           gDp.hpdState, rd(kAux + kRegHpdIntStatus), DpPhy::readMdssGdsc());
 
     /* Set sink power state D0 (DPCD 0x00600 = 0x01) */
     const uint8_t pwrD0 = 0x01u;
@@ -1292,8 +1352,8 @@ static void dpWorker(void *, wait_result_t) {
                     runBringupLocked();
                 }
             }
-        } else if (gDp.stage == -3 && gDp.hpdState == 0u) {
-            /* Dock powers down its DP converter when no HDMI cable is attached:
+        } else if (gDp.stage == -3) {
+            /* Dock DP-to-HDMI bridge MCU may finish booting after Type-C AltMode entry (or wait for HDMI cable):
              * Probe 1 byte at DPCD 0x00000 gently every 2.5s without resetting QMP PHY or WCD9395. */
             uint8_t rev = 0u;
             if (DpPhy::gPhy.auxReady && DpPhy::gPhy.auxClkOn &&
