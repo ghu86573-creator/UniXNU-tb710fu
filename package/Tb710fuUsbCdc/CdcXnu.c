@@ -92,6 +92,8 @@ extern void tb710fu_adsp_report(void)
     __attribute__((weak_import));
 extern void tb710fu_audio_report(void)
     __attribute__((weak_import));
+extern void tb710fu_dp_report(void)
+    __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size)
     __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
@@ -157,7 +159,7 @@ static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
  * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu,
  * 14=bl, 15=input, 16=wifi, 17=type, 18=cpu, 19=tail, 20=power, 21=cores,
- * 22=threads, 23=iris. */
+ * 22=threads, 23=iris, 24=dp. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -538,14 +540,10 @@ static int cdc_pm8550b_repeater_start(void)
 
     cdc_mark("rptr-enable");
     cdc_checkpoint("rptr-en");
+    /* Preserve Lenovo TB710FU factory PM8550B OTP calibration on 0x51..0x5a
+     * (dtbo_12.dts has zero qcom,param-override-seq overrides). */
     if (!cdc_spmi_write(channels, (unsigned)apid,
                         TB710FU_CDC_REPEATER_ENABLE, 0x80u) ||
-        !cdc_spmi_write(channels, (unsigned)apid,
-                        TB710FU_CDC_REPEATER_TUNE_CURRENT, 0x08u) ||
-        !cdc_spmi_write(channels, (unsigned)apid,
-                        TB710FU_CDC_REPEATER_TUNE_SQUELCH, 0x03u) ||
-        !cdc_spmi_write(channels, (unsigned)apid,
-                        TB710FU_CDC_REPEATER_TUNE_PREEMPHASIS, 0x05u) ||
         !cdc_spmi_write(channels, (unsigned)apid, 0xe8u, 0) ||
         !cdc_spmi_write(channels, (unsigned)apid, 0xedu, 0)) {
         cdc_refuse("spmi-write");
@@ -763,7 +761,7 @@ static unsigned cdc_verb(const char *verb)
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
         "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
-        "threads", "iris"
+        "threads", "iris", "dp"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -945,6 +943,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   ioreg <text>    IORegistry services matching text\n");
     cdc_log("TB710FU SHELL:   ps              dump BSD processes\n");
     cdc_log("TB710FU SHELL:   disp            GopDisplay clients/frames/swap summary\n");
+    cdc_log("TB710FU SHELL:   dp              Type-C DisplayPort live & last-session report\n");
     cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
     cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
     cdc_log("TB710FU SHELL:   iris            Inspect Iris Apps SMMU routes\n");
@@ -1118,6 +1117,11 @@ static void cdc_exec_pending_cmd(void)
             if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf)))
                 cdc_log("%s", iris_buf);
         }
+        return;
+    } else if (cmd == 24u) {
+        cdc_log("TB710FU CDC: cmd=dp\n");
+        if (tb710fu_dp_report) tb710fu_dp_report();
+        else cdc_log("TB710FU SHELL: dp unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

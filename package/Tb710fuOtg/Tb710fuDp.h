@@ -160,6 +160,44 @@ struct State {
     bool trainedEnhanced;
     uint8_t swingLvl;
     uint8_t preLvl;
+
+    /* Persistent black-box snapshot of the most recent DP AltMode session (NEVER wiped on unplug!) */
+    struct LastSession {
+        uint32_t seq;
+        int maxStage;
+        int finalStage;
+        int lastNonZeroErr;
+        uint8_t altOrient;
+        uint8_t altMux;
+        uint8_t altPin;
+        uint8_t altHpd;
+        uint32_t altCnt;
+        uint32_t hwVer;
+        uint32_t mdssGdsc;
+        uint32_t hpdIntSt;
+        uint32_t intrSt;
+        uint32_t auxPhyInt;
+        uint32_t dpPhySt;
+        uint32_t cReady;
+        uint32_t cmnSt;
+        uint32_t mainlinkReady;
+        uint8_t dpcd[16];
+        uint8_t sinkCount;
+        uint8_t linkStatus[6];
+        bool edidOk;
+        uint32_t edidBytes;
+        char monitor[16];
+        uint32_t hAct;
+        uint32_t vAct;
+        uint32_t refresh;
+        uint32_t pclkKhz;
+        uint32_t trainedLanes;
+        uint32_t trainedRateMbps;
+        uint8_t swing;
+        uint8_t pre;
+        uint8_t ssc;
+        uint32_t maxFrames;
+    } hist;
 };
 
 static State gDp = {};
@@ -548,10 +586,18 @@ static void setPatternStateBit(uint32_t stateBit) {
 
 static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool dpOnly4Lane,
                       bool enhanced, bool tps3, bool tps4, bool downspread) {
-    if (!DpPhy::configureLink(linkRateMbps, lanes, reverse, dpOnly4Lane)) {
+    gDp.hist.ssc = downspread ? 1u : 0u;
+    if (!DpPhy::configureLink(linkRateMbps, lanes, reverse, dpOnly4Lane, downspread)) {
         gDp.lastErr = -101;
+        gDp.hist.lastNonZeroErr = -101;
+        gDp.hist.cReady = DpPhy::gPhy.lastCReady;
+        gDp.hist.cmnSt = DpPhy::gPhy.lastCmnStatus;
+        gDp.hist.dpPhySt = DpPhy::gPhy.lastPhyStatus;
         return false;
     }
+    gDp.hist.cReady = DpPhy::gPhy.lastCReady;
+    gDp.hist.cmnSt = DpPhy::gPhy.lastCmnStatus;
+    gDp.hist.dpPhySt = DpPhy::gPhy.lastPhyStatus;
 
     /* Reset & enable DP mainlink controller while link clocks are running (dp_catalog_ctrl_mainlink_ctrl) */
     wr(kLink + kRegMainlinkCtrl, 0x00u);
@@ -604,8 +650,10 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         IODelay(1200);
         if (auxDpcdRead(0x00202u, st, 6u) < 0) {
             gDp.lastErr = -104;
+            gDp.hist.lastNonZeroErr = -104;
             return false;
         }
+        memcpy(gDp.hist.linkStatus, st, 6u);
         if (crDone(st, lanes)) {
             okCr = true;
             break;
@@ -624,6 +672,7 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         (void)auxDpcdWrite(0x00102u, &patOff, 1u);
         wr(kLink + kRegStateCtrl, 0x00u);
         gDp.lastErr = -105;
+        gDp.hist.lastNonZeroErr = -105;
         return false;
     }
 
@@ -655,10 +704,13 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         IODelay(4000);
         if (auxDpcdRead(0x00202u, st, 6u) < 0) {
             gDp.lastErr = -107;
+            gDp.hist.lastNonZeroErr = -107;
             return false;
         }
+        memcpy(gDp.hist.linkStatus, st, 6u);
         if (!crDone(st, lanes)) {
             gDp.lastErr = -108;
+            gDp.hist.lastNonZeroErr = -108;
             break;
         }
         if (eqDone(st, lanes)) {
@@ -672,6 +724,7 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         (void)auxDpcdWrite(0x00102u, &patOff, 1u);
         wr(kLink + kRegStateCtrl, 0x00u);
         if (gDp.lastErr != -108) gDp.lastErr = -109;
+        gDp.hist.lastNonZeroErr = gDp.lastErr;
         return false;
     }
 
@@ -1082,15 +1135,20 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
                 if ((rd(kLink + kRegMainlinkReady) & 1u) != 0u) break;
                 IODelay(100);
             }
+            const uint32_t mlReady = rd(kLink + kRegMainlinkReady);
             printf("TB710FU DP: SEND_VIDEO ready=%08x mvid=0x%x nvid=0x%x tu=%u vb=0x%08x/0x%08x\n",
-                   rd(kLink + kRegMainlinkReady), mvid, nvid, tu.tuSizeMinus1 + 1u, vb1, vb2);
+                   mlReady, mvid, nvid, tu.tuSizeMinus1 + 1u, vb1, vb2);
             gDp.scanoutActive = true;
             gDp.stage = 5;
+            gDp.hist.mainlinkReady = mlReady;
+            gDp.hist.finalStage = 5;
+            if (gDp.hist.maxStage < 5) gDp.hist.maxStage = 5;
         } else {
             wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE until GopDisplay settles */
             gDp.scanoutActive = false;
             gDp.stage = 4;
             gDp.lastErr = -121;
+            gDp.hist.lastNonZeroErr = -121;
             return false;
         }
     } else {
@@ -1202,6 +1260,17 @@ static void runBringupLocked() {
         }
     }
 
+    /* Record persistent session metadata (NEVER cleared on unplug!) */
+    memset(&gDp.hist, 0, sizeof(gDp.hist));
+    static uint32_t sDpSessionSeq = 0u;
+    gDp.hist.seq = ++sDpSessionSeq;
+    gDp.hist.altOrient = gDp.orientation;
+    gDp.hist.altMux = gDp.muxCtrl;
+    gDp.hist.altPin = gDp.pinAssignment;
+    gDp.hist.altHpd = gDp.hpdState;
+    gDp.hist.altCnt = gDp.altNotifyCount;
+    strlcpy(gDp.hist.monitor, "none", sizeof(gDp.hist.monitor));
+
     /* Route SBU1/SBU2 through WCD9395 to SM8650 DP_AUXP/DP_AUXM (no-op if already set!) */
     (void)WcdUsbss::setDpAux(true, reverse);
 
@@ -1211,6 +1280,8 @@ static void runBringupLocked() {
     if (!DpPhy::initAux(reverse, dpOnly4Lane)) {
         gDp.stage = -2;
         gDp.lastErr = -19;
+        gDp.hist.finalStage = -2;
+        gDp.hist.lastNonZeroErr = -19;
         return;
     }
 
@@ -1221,10 +1292,14 @@ static void runBringupLocked() {
         wr(kAhb + kRegPhyCtrl, 0x00u);
     }
     gDp.hwVersion = rd(kAhb + kRegHwVersion);
+    gDp.hist.hwVer = gDp.hwVersion;
+    gDp.hist.mdssGdsc = DpPhy::readMdssGdsc();
     dpEnableCtrlIrq(true);
     dpConfigHpd(true);
     auxResetAndEnable();
     gDp.stage = 1;
+    gDp.hist.maxStage = 1;
+    gDp.hist.finalStage = 1;
 
     /* Cycle DP_PHY_AUX_CFG1 calibration settings per msm_drm.ko dp_catalog_aux_update_cfg if initial read fails */
     static constexpr uint8_t kAuxCfg1Cal[4] = {0x13u, 0x23u, 0x1du, 0x20u};
@@ -1256,32 +1331,47 @@ static void runBringupLocked() {
         auxResetAndEnable();
         gDp.stage = -3;
         gDp.lastErr = -60;
+        gDp.hist.finalStage = -3;
+        gDp.hist.lastNonZeroErr = -60;
+        gDp.hist.mdssGdsc = DpPhy::readMdssGdsc();
+        gDp.hist.hpdIntSt = rd(kAux + kRegHpdIntStatus);
+        gDp.hist.intrSt = rd(kAhb + kRegIntrStatus);
+        gDp.hist.auxPhyInt = DpPhy::readAuxPhyIntStatus();
+        gDp.hist.dpPhySt = DpPhy::readDpPhyStatus();
         printf("TB710FU DP: AUX DPCD timeout mux=%u orient=%u pin=%u hpd=%u hw=%08x gdsc=%08x hpdSt=%08x intr=%08x auxInt=%02x phySt=%02x\n",
                gDp.muxCtrl, gDp.orientation, gDp.pinAssignment, gDp.hpdState,
-               gDp.hwVersion, DpPhy::readMdssGdsc(), rd(kAux + kRegHpdIntStatus),
-               rd(kAhb + kRegIntrStatus), DpPhy::readAuxPhyIntStatus(), DpPhy::readDpPhyStatus());
+               gDp.hwVersion, gDp.hist.mdssGdsc, gDp.hist.hpdIntSt,
+               gDp.hist.intrSt, gDp.hist.auxPhyInt, gDp.hist.dpPhySt);
         return;
     }
+    memcpy(gDp.hist.dpcd, gDp.dpcd, 16u);
+    gDp.hist.hpdIntSt = rd(kAux + kRegHpdIntStatus);
+    gDp.hist.mdssGdsc = DpPhy::readMdssGdsc();
     printf("TB710FU DP: AUX DPCD ok rev=%02x rate=%02x lanes=%02x down=%02x port=%02x hpd=%u hpdSt=%08x gdsc=%08x\n",
            gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2], gDp.dpcd[3], gDp.dpcd[5],
-           gDp.hpdState, rd(kAux + kRegHpdIntStatus), DpPhy::readMdssGdsc());
+           gDp.hpdState, gDp.hist.hpdIntSt, gDp.hist.mdssGdsc);
 
     /* Set sink power state D0 (DPCD 0x00600 = 0x01) */
     const uint8_t pwrD0 = 0x01u;
     (void)auxDpcdWrite(0x00600u, &pwrD0, 1u);
     IODelay(2000);
 
-    /* If hpdState == 0 on a multiport dock, check DPCD 0x00200 SINK_COUNT & 0x00005 DWN_STRM_PORT_PRESENT */
+    /* Read DPCD 0x00200 SINK_COUNT for diagnostics and downstream HDMI hotplug check */
     uint8_t sinkCount = 0u;
-    if (gDp.hpdState == 0u && (gDp.dpcd[5] & 0x01u) != 0u && auxDpcdRead(0x00200u, &sinkCount, 1u) >= 0) {
-        const uint8_t count = static_cast<uint8_t>((sinkCount & 0x3fu) | ((sinkCount >> 1) & 0x40u));
-        if (count == 0u) {
-            gDp.stage = 2;
-            gDp.lastErr = -61; /* Dock DP bridge alive; waiting quietly for HDMI monitor hotplug */
-            return;
-        }
+    if (auxDpcdRead(0x00200u, &sinkCount, 1u) >= 0) {
+        gDp.hist.sinkCount = static_cast<uint8_t>((sinkCount & 0x3fu) | ((sinkCount >> 1) & 0x40u));
+    }
+    if (gDp.hpdState == 0u && (gDp.dpcd[5] & 0x01u) != 0u && gDp.hist.sinkCount == 0u) {
+        gDp.stage = 2;
+        gDp.lastErr = -61; /* Dock DP bridge alive; waiting quietly for HDMI monitor hotplug */
+        gDp.hist.maxStage = 2;
+        gDp.hist.finalStage = 2;
+        gDp.hist.lastNonZeroErr = -61;
+        return;
     }
     gDp.stage = 2;
+    gDp.hist.maxStage = 2;
+    gDp.hist.finalStage = 2;
 
     uint32_t maxLanes = gDp.dpcd[2] & 0x1fu;
     const uint32_t physMaxLanes = dpOnly4Lane ? 4u : 2u;
@@ -1298,33 +1388,42 @@ static void runBringupLocked() {
 
     /* Read EDID (Block 0 + optional CEA Block 1) */
     gDp.edidValid = readEdidBlocks(gDp.edid, gDp.edidBytes);
+    gDp.hist.edidOk = gDp.edidValid;
+    gDp.hist.edidBytes = gDp.edidBytes;
     if (gDp.edidValid) {
         gDp.stage = 3;
+        gDp.hist.maxStage = 3;
+        gDp.hist.finalStage = 3;
     } else {
         strlcpy(gDp.monitorName, "Fallback1080p", sizeof(gDp.monitorName));
     }
 
-    /* Try descending link rates: maxRate -> 2700 -> 1620 */
+    /* Try descending link rates: maxRate -> 2700 -> 1620 (with exact 4nm-v1.1 SSC, plus non-SSC fallback) */
     const uint32_t rates[3] = {maxRate, 2700u, 1620u};
     bool trained = false;
-    for (int r = 0; r < 3 && !trained; ++r) {
-        if (rates[r] > maxRate) continue;
-        if (r > 0 && rates[r] == rates[r - 1]) continue;
-        trained = trainLink(rates[r], maxLanes, reverse, dpOnly4Lane, enhanced, tps3, tps4, downspread);
-    }
-    if (!trained && maxLanes > 2u) {
-        /* Fallback to 2 lanes if 4-lane cable/adapter has marginal SuperSpeed pairs */
+    for (int sscPass = 0; sscPass < (downspread ? 2 : 1) && !trained; ++sscPass) {
+        const bool useSsc = (sscPass == 0) ? downspread : false;
         for (int r = 0; r < 3 && !trained; ++r) {
             if (rates[r] > maxRate) continue;
             if (r > 0 && rates[r] == rates[r - 1]) continue;
-            trained = trainLink(rates[r], 2u, reverse, dpOnly4Lane, enhanced, tps3, tps4, downspread);
+            trained = trainLink(rates[r], maxLanes, reverse, dpOnly4Lane, enhanced, tps3, tps4, useSsc);
+        }
+        if (!trained && maxLanes > 2u) {
+            /* Fallback to 2 lanes if 4-lane cable/adapter has marginal SuperSpeed pairs */
+            for (int r = 0; r < 3 && !trained; ++r) {
+                if (rates[r] > maxRate) continue;
+                if (r > 0 && rates[r] == rates[r - 1]) continue;
+                trained = trainLink(rates[r], 2u, reverse, dpOnly4Lane, enhanced, tps3, tps4, useSsc);
+            }
         }
     }
     if (!trained) {
         DpPhy::stopLinkAndStream();
         gDp.stage = -4;
-        printf("TB710FU DP: link training failed err=%d (dpcd=%02x.%02x.%02x.%02x)\n",
-               gDp.lastErr, gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2], gDp.dpcd[3]);
+        gDp.hist.finalStage = -4;
+        printf("TB710FU DP: link training failed err=%d (dpcd=%02x.%02x.%02x.%02x linkSt=%02x.%02x.%02x)\n",
+               gDp.lastErr, gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2], gDp.dpcd[3],
+               gDp.hist.linkStatus[0], gDp.hist.linkStatus[1], gDp.hist.linkStatus[2]);
         return;
     }
 
@@ -1340,6 +1439,17 @@ static void runBringupLocked() {
 
     gDp.stage = 4;
     gDp.lastErr = 0;
+    gDp.hist.maxStage = 4;
+    gDp.hist.finalStage = 4;
+    strlcpy(gDp.hist.monitor, gDp.monitorName, sizeof(gDp.hist.monitor));
+    gDp.hist.hAct = gDp.mode.hActive;
+    gDp.hist.vAct = gDp.mode.vActive;
+    gDp.hist.refresh = gDp.mode.refreshHz;
+    gDp.hist.pclkKhz = gDp.mode.pclkKhz;
+    gDp.hist.trainedLanes = gDp.trainedLanes;
+    gDp.hist.trainedRateMbps = gDp.trainedRateMbps;
+    gDp.hist.swing = gDp.swingLvl;
+    gDp.hist.pre = gDp.preLvl;
     printf("TB710FU DP: trained %ux%uMbps '%s' %ux%u@%uHz pclk=%ukHz (edid=%uB)\n",
            gDp.trainedLanes, gDp.trainedRateMbps, gDp.monitorName,
            gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz,
@@ -1421,6 +1531,8 @@ static void dpWorker(void *, wait_result_t) {
         } else if (gDp.stage >= 4) {
             if (gDp.scanoutActive) {
                 DpScanout::syncLiveSurface();
+                const uint32_t fc = DpScanout::frameCount();
+                if (fc > gDp.hist.maxFrames) gDp.hist.maxFrames = fc;
             } else if (gDp.scanoutWanted && !gDp.bistWanted && gDp.lastErr == -121) {
                 /* Retry attaching DpScanout once GopDisplay finishes probing VIG0..3 */
                 (void)configureVideoOutput(gDp.mode, false, true);
@@ -1443,14 +1555,43 @@ static void dpWorker(void *, wait_result_t) {
     }
 }
 
-static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[480];
+static void formatLastSessionLocked(char *buf, size_t cap) {
+    const auto &h = gDp.hist;
+    snprintf(buf, cap,
+             "seq=%u stage=%d(max=%d) err=%d alt=(cnt=%u orient=%u mux=%u pin=%u hpd=%u) "
+             "regs=(hw=%08x gdsc=%08x hpdSt=%08x intr=%08x auxInt=%02x phySt=%02x cRdy=%02x cmn=%02x mlRdy=%08x) "
+             "dpcd=(%02x.%02x.%02x.%02x.%02x.%02x sink=%u) linkSt=(%02x.%02x.%02x.%02x.%02x.%02x) "
+             "edid=(ok=%d %uB '%s' %ux%u@%u %ukHz) trained=(%ux%uMbps sw=%u pre=%u ssc=%u) frames=%u",
+             h.seq, h.finalStage, h.maxStage, h.lastNonZeroErr,
+             h.altCnt, h.altOrient, h.altMux, h.altPin, h.altHpd,
+             h.hwVer, h.mdssGdsc, h.hpdIntSt, h.intrSt, h.auxPhyInt, h.dpPhySt, h.cReady, h.cmnSt, h.mainlinkReady,
+             h.dpcd[0], h.dpcd[1], h.dpcd[2], h.dpcd[3], h.dpcd[4], h.dpcd[5], h.sinkCount,
+             h.linkStatus[0], h.linkStatus[1], h.linkStatus[2], h.linkStatus[3], h.linkStatus[4], h.linkStatus[5],
+             h.edidOk ? 1 : 0, h.edidBytes, h.monitor[0] ? h.monitor : "none",
+             h.hAct, h.vAct, h.refresh, h.pclkKhz,
+             h.trainedLanes, h.trainedRateMbps, h.swing, h.pre, h.ssc, h.maxFrames);
+}
+
+static void formatLastSession(char *buf, size_t cap) {
+    if (!gDp.lock) {
+        snprintf(buf, cap, "seq=0 uninitialized");
+        return;
+    }
     IOLockLock(gDp.lock);
+    formatLastSessionLocked(buf, cap);
+    IOLockUnlock(gDp.lock);
+}
+
+static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    char buf[960];
+    char histBuf[480];
+    IOLockLock(gDp.lock);
+    formatLastSessionLocked(histBuf, sizeof(histBuf));
     snprintf(buf, sizeof(buf),
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
              "phy=(aux=%d pll=%d linkClk=%d pixClk=%d dp4=%d) dpcd=(%02x,%02x,%02x,%02x) "
              "edid=(ok=%d bytes=%u name=%s mode=%ux%u@%u pclk=%ukHz) "
-             "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u fb=%ux%u)",
+             "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u fb=%ux%u) | hist=[%s]",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
@@ -1463,7 +1604,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              gDp.trainedLanes, gDp.trainedRateMbps, gDp.swingLvl, gDp.preLvl,
              gDp.bistActive ? 1 : 0,
              gDp.scanoutWanted ? 1 : 0, gDp.scanoutActive ? 1 : 0,
-             DpScanout::frameCount(), DpScanout::gScanout.fbW, DpScanout::gScanout.fbH);
+             DpScanout::frameCount(), DpScanout::gScanout.fbW, DpScanout::gScanout.fbH,
+             histBuf);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
@@ -1558,3 +1700,25 @@ static void start() {
 }
 
 } // namespace DpCtrl
+
+extern "C" void tb710fu_dp_report(void) {
+    if (!DpCtrl::gDp.started || !DpCtrl::gDp.lock) {
+        printf("TB710FU DP LIVE: uninitialized\n");
+        return;
+    }
+    char histBuf[480];
+    IOLockLock(DpCtrl::gDp.lock);
+    DpCtrl::formatLastSessionLocked(histBuf, sizeof(histBuf));
+    printf("TB710FU DP LIVE: stage=%d err=%d alt=(cnt=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u) "
+           "phy=(aux=%d pll=%d link=%d pix=%d dp4=%d) scanout=(active=%d frames=%u fb=%ux%u)\n",
+           DpCtrl::gDp.stage, DpCtrl::gDp.lastErr,
+           DpCtrl::gDp.altNotifyCount, DpCtrl::gDp.orientation, DpCtrl::gDp.muxCtrl,
+           DpCtrl::gDp.svid, DpCtrl::gDp.pinAssignment, DpCtrl::gDp.hpdState,
+           DpPhy::gPhy.auxReady ? 1 : 0, DpPhy::gPhy.pllReady ? 1 : 0,
+           DpPhy::gPhy.linkClksOn ? 1 : 0, DpPhy::gPhy.pixelClkOn ? 1 : 0,
+           DpPhy::gPhy.dpOnly4Lane ? 1 : 0,
+           DpCtrl::gDp.scanoutActive ? 1 : 0, DpScanout::frameCount(),
+           DpScanout::gScanout.fbW, DpScanout::gScanout.fbH);
+    IOLockUnlock(DpCtrl::gDp.lock);
+    printf("TB710FU DP HIST: %s\n", histBuf);
+}

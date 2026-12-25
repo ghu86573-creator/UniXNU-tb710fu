@@ -697,16 +697,15 @@ bool switchDwc3Role(bool host)
         barrier();
     }
 
-    // Matches factory dwc3_otg_start_host (0x73f0..0x7440 in dwc3-msm.ko):
-    // TB710FU DTB has snps,dis_u2_susphy_quirk (SUSPHY bit 6 = 0) and does NOT set
-    // snps,dis_enblslpm_quirk, so Host mode sets GUSB2PHYCFG.ENBLSLPM (bit 8 = 1)
-    // alongside GUCTL1.RESUME_OPMODE_HS_HOST (bit 8 = 1), and pulses PHYSOFTRST (bit 31)
-    // before XHCI starts to synchronize UTMI after eUSB2 PHY re-init.
+    // Matches factory dwc3_msm_resume (0xb47c in dwc3-msm.ko: `and ~0x140`) + mdwc3_usb2_phy_soft_reset:
+    // Pulse GUSB2PHYCFG.PHYSOFTRST (bit 31) before XHCI starts to synchronize UTMI after eUSB2 PHY +
+    // repeater re-init, then clear BOTH SUSPHY (bit 6) AND ENBLSLPM (bit 8) during active Host operation
+    // so DWC3 never asserts utmi_sleep_n / utmi_l1_suspend_n across inter-transfer idle gaps behind USB2 Hubs!
     if (host) {
         gbl.va[0x200 / 4] = gbl.va[0x200 / 4] | (1u << 31);
         barrier();
         IODelay(100);
-        gbl.va[0x200 / 4] = (gbl.va[0x200 / 4] & ~((1u << 31) | (1u << 6))) | (1u << 8);
+        gbl.va[0x200 / 4] = gbl.va[0x200 / 4] & ~((1u << 31) | (1u << 8) | (1u << 6));
         barrier();
         IODelay(100);
     } else {
@@ -1321,6 +1320,9 @@ public:
             setProperty("Tb710fuOtgIrqStats", d);
             d->release();
         }
+        char dpHist[480];
+        DpCtrl::formatLastSession(dpHist, sizeof(dpHist));
+        setProperty("Tb710fuDpLastSession", dpHist);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
@@ -1350,7 +1352,7 @@ static MmioRegion gGicDist = {};
 static void otgWaitHostSettledForComboDp(bool comboDock)
 {
     if (!comboDock || gOtgMode != 1u || !gRoleLock) return;
-    for (unsigned w = 0; w < 60u; ++w) {
+    for (unsigned w = 0; w < 160u; ++w) {
         IOLockLock(gRoleLock);
         const bool settling = (!gCableDetached && gRoleWanted == kRoleHost && gRoleApplied != kRoleHost);
         IOLockUnlock(gRoleLock);
@@ -1621,8 +1623,9 @@ static OtgRole enterHostMode()
             const uint32_t gctlBefore = gbl.va[0x110 / 4];
             const uint32_t gsbusBefore = gbl.va[0x100 / 4];
             const uint32_t guctlBefore = gbl.va[0x12c / 4];
-            // Keep SUSPHY (bit 6) = 0 and ENBLSLPM (bit 8) = 1 in Host mode post-HCRST matching dwc3_otg_start_host.
-            gbl.va[0x200 / 4] = (u2Before & ~(1u << 6)) | (1u << 8);
+            // Keep BOTH SUSPHY (bit 6) = 0 AND ENBLSLPM (bit 8) = 0 in active Host mode post-HCRST
+            // matching dwc3_msm_resume (~0x140) so UTMI never enters sleep between XHCI control stages.
+            gbl.va[0x200 / 4] = u2Before & ~((1u << 8) | (1u << 6));
             // Keep SUSPHY clear unless mode 7 explicitly tests post-start SUSPHY,
             // and re-apply LU3LFPSRXTIM (300 ns U3 exit handshake) after HCRST.
             const uint32_t suspend = Usb3Phy::state.suspendAfterStart ? (1u << 17) : 0u;
@@ -1686,7 +1689,8 @@ static OtgRole enterHostMode()
                         (void)configureHostLink(gbl.va, qs, false, true);
                     }
                     (void)selectPipeClock(qs, false);
-                    printf("TB710FU OTG: isolated DWC3 onto UTMI clock for USB2-only DP dock (qs=%08x extra=%08x)\n",
+                    Usb3Phy::stop();
+                    printf("TB710FU OTG: isolated DWC3 onto UTMI & released unused USB3 PCS for USB2-only DP dock (qs=%08x extra=%08x)\n",
                            qs[0x8 / 4], qs[kExtraInput]);
                 }
             } else {

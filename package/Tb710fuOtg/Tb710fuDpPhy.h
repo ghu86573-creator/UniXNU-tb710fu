@@ -107,7 +107,7 @@ static constexpr RegVal kSerdesCommon[] = {
     {0x0e8, 0x06}, {0x164, 0x30}, {0x0f4, 0x0f}, {0x078, 0x36},
     {0x074, 0x16}, {0x070, 0x06}, {0x090, 0x00}, {0x174, 0x12},
     {0x0a0, 0x3f}, {0x0a4, 0x00}, {0x140, 0x00}, {0x0bc, 0x0a},
-    {0x07c, 0x14}, {0x13c, 0x00}, {0x0dc, 0x17}, {0x170, 0x0f},
+    {0x07c, 0x14}, {0x13c, 0x00}, {0x0dc, 0x1f}, {0x170, 0x0f},
 };
 
 static constexpr RegVal kSerdesRbr[] = {
@@ -180,6 +180,9 @@ struct State {
     uint32_t lanes;
     uint32_t pixelM;
     uint32_t pixelN;
+    uint32_t lastCReady;
+    uint32_t lastCmnStatus;
+    uint32_t lastPhyStatus;
 };
 
 static State gPhy = {};
@@ -344,6 +347,8 @@ static bool initAuxLocked(bool reverse, bool dpOnly4Lane) {
     }
     (void)enableCbcr(gPhy.gccUsb, 0x60u);
     (void)enableCbcr(gPhy.gccUsb, 0x64u);
+    /* Enable GCC_USB3_PRIM_PHY_PIPE_CLK (core_usb_pipe_clk in dtb_3.dtb qcom,dp_display@ae154000) */
+    wr(gPhy.gccUsb, 0x68u, rd(gPhy.gccUsb, 0x68u) | 1u);
 
     /* Enable DISP_CC AHB + DPTX0 AUX clock (parent 0 = BI_TCXO 19.2 MHz) first */
     (void)enableCbcr(gPhy.dispCc, kDispCcAhbCbcr);
@@ -392,7 +397,7 @@ static bool initAuxLocked(bool reverse, bool dpOnly4Lane) {
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
     IODelay(20);
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, kPdCtlAuxBase);
-    wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x17u);
+    wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x1fu);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x00u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg2, 0xa4u);
@@ -464,7 +469,8 @@ static void setSwingPre(uint32_t linkRateMbps, uint32_t vLevel, uint32_t pLevel)
     if (gComboPhyLock) IOLockUnlock(gComboPhyLock);
 }
 
-static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool dpOnly4Lane) {
+static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reverse,
+                                bool dpOnly4Lane, bool downspread) {
     if (!gPhy.auxReady && !initAuxLocked(reverse, dpOnly4Lane)) return false;
 
     /* Park DISP_CC link & pixel RCGs on BI_TCXO before changing QMP DP SERDES PLL frequency! */
@@ -474,10 +480,17 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
     const RegVal *rateTbl = nullptr;
     size_t rateLen = 0;
     uint32_t vcoDiv = 1u;
+    uint8_t sscStep1 = 0x92u, sscStep2 = 0x01u;
     switch (linkRateMbps) {
     case 1620u: rateTbl = kSerdesRbr; rateLen = sizeof(kSerdesRbr) / sizeof(kSerdesRbr[0]); vcoDiv = 1u; break;
     case 2700u: rateTbl = kSerdesHbr; rateLen = sizeof(kSerdesHbr) / sizeof(kSerdesHbr[0]); vcoDiv = 1u; break;
-    case 5400u: rateTbl = kSerdesHbr2; rateLen = sizeof(kSerdesHbr2) / sizeof(kSerdesHbr2[0]); vcoDiv = 2u; break;
+    case 5400u:
+        rateTbl = kSerdesHbr2;
+        rateLen = sizeof(kSerdesHbr2) / sizeof(kSerdesHbr2[0]);
+        vcoDiv = 2u;
+        sscStep1 = 0x18u;
+        sscStep2 = 0x02u;
+        break;
     case 8100u: rateTbl = kSerdesHbr3; rateLen = sizeof(kSerdesHbr3) / sizeof(kSerdesHbr3[0]); vcoDiv = 0u; break;
     default: return false;
     }
@@ -488,6 +501,22 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
 
     writeTbl(gPhy.qmp, kOffSerdes, kSerdesCommon, sizeof(kSerdesCommon) / sizeof(kSerdesCommon[0]));
     writeTbl(gPhy.qmp, kOffSerdes, rateTbl, rateLen);
+    /* Exact 4nm-v1.1 SSC registers from msm_drm.ko (.rodata+0x484c / dp_config_vco_rate_4nm @ 0x4df9c) */
+    if (downspread) {
+        wr(gPhy.qmp, kOffSerdes + 0x0c0u, 0x01u);     /* QSERDES_COM_SSC_EN_CENTER */
+        wr(gPhy.qmp, kOffSerdes + 0x0c4u, 0x00u);     /* QSERDES_COM_SSC_ADJ_PER1 */
+        wr(gPhy.qmp, kOffSerdes + 0x0ccu, 0x6bu);     /* QSERDES_COM_SSC_PER1 */
+        wr(gPhy.qmp, kOffSerdes + 0x0d0u, 0x02u);     /* QSERDES_COM_SSC_PER2 */
+        wr(gPhy.qmp, kOffSerdes + 0x060u, sscStep1);  /* QSERDES_COM_SSC_STEP_SIZE1_MODE0 */
+        wr(gPhy.qmp, kOffSerdes + 0x064u, sscStep2);  /* QSERDES_COM_SSC_STEP_SIZE2_MODE0 */
+    } else {
+        wr(gPhy.qmp, kOffSerdes + 0x0c0u, 0x00u);
+        wr(gPhy.qmp, kOffSerdes + 0x0c4u, 0x00u);
+        wr(gPhy.qmp, kOffSerdes + 0x0ccu, 0x00u);
+        wr(gPhy.qmp, kOffSerdes + 0x0d0u, 0x00u);
+        wr(gPhy.qmp, kOffSerdes + 0x060u, 0x00u);
+        wr(gPhy.qmp, kOffSerdes + 0x064u, 0x00u);
+    }
     writeTbl(gPhy.qmp, kOffTxa, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
     writeTbl(gPhy.qmp, kOffTxb, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
 
@@ -517,18 +546,23 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
 
     if (!pollMask(gPhy.qmp, kOffSerdes + kComCReadyStatus, 0x01u, 0x01u, 50, 500) ||
         !pollMask(gPhy.qmp, kOffSerdes + kComCmnStatus, 0x03u, 0x03u, 50, 500)) {
+        gPhy.lastCReady = rd(gPhy.qmp, kOffSerdes + kComCReadyStatus);
+        gPhy.lastCmnStatus = rd(gPhy.qmp, kOffSerdes + kComCmnStatus);
+        gPhy.lastPhyStatus = rd(gPhy.qmp, kOffDpPhy + kPhyStatus);
         printf("TB710FU DP: PHY PLL lock timeout (c_ready=%02x cmn=%02x)\n",
-               rd(gPhy.qmp, kOffSerdes + kComCReadyStatus),
-               rd(gPhy.qmp, kOffSerdes + kComCmnStatus));
+               gPhy.lastCReady, gPhy.lastCmnStatus);
         return false;
     }
+    gPhy.lastCReady = rd(gPhy.qmp, kOffSerdes + kComCReadyStatus);
+    gPhy.lastCmnStatus = rd(gPhy.qmp, kOffSerdes + kComCmnStatus);
 
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x19u);
     if (!pollMask(gPhy.qmp, kOffDpPhy + kPhyStatus, 0x03u, 0x03u, 50, 500)) {
-        printf("TB710FU DP: PHY_STATUS ready timeout (status=%02x)\n",
-               rd(gPhy.qmp, kOffDpPhy + kPhyStatus));
+        gPhy.lastPhyStatus = rd(gPhy.qmp, kOffDpPhy + kPhyStatus);
+        printf("TB710FU DP: PHY_STATUS ready timeout (status=%02x)\n", gPhy.lastPhyStatus);
         return false;
     }
+    gPhy.lastPhyStatus = rd(gPhy.qmp, kOffDpPhy + kPhyStatus);
     gPhy.pllReady = true;
 
     /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, hid_div = 1).
@@ -574,11 +608,13 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
     IODelay(2000);
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x19u);
     if (!pollMask(gPhy.qmp, kOffDpPhy + kPhyStatus, 0x02u, 0x02u, 50, 500)) {
-        printf("TB710FU DP: PHY_STATUS post-lane timeout\n");
+        gPhy.lastPhyStatus = rd(gPhy.qmp, kOffDpPhy + kPhyStatus);
+        printf("TB710FU DP: PHY_STATUS post-lane timeout (status=%02x)\n", gPhy.lastPhyStatus);
         stopLinkClocksLocked();
         gPhy.pllReady = false;
         return false;
     }
+    gPhy.lastPhyStatus = rd(gPhy.qmp, kOffDpPhy + kPhyStatus);
 
     wr(gPhy.qmp, kOffTxa + kTxPolInv, 0x0au);
     wr(gPhy.qmp, kOffTxb + kTxPolInv, 0x0au);
@@ -589,10 +625,11 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
     return true;
 }
 
-static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool dpOnly4Lane) {
+static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse,
+                          bool dpOnly4Lane, bool downspread = false) {
     ensureComboPhyLock();
     if (gComboPhyLock) IOLockLock(gComboPhyLock);
-    const bool ok = configureLinkLocked(linkRateMbps, lanes, reverse, dpOnly4Lane);
+    const bool ok = configureLinkLocked(linkRateMbps, lanes, reverse, dpOnly4Lane, downspread);
     if (gComboPhyLock) IOLockUnlock(gComboPhyLock);
     return ok;
 }
