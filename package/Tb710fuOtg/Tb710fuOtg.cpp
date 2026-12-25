@@ -53,7 +53,10 @@ constexpr uint64_t kSmmuBase = 0x15000000ULL;
 constexpr uint64_t kSmmuBytes = 0x100000ULL;
 constexpr uint64_t kSpmiCoreBase = 0x0c400000ULL;
 constexpr uint64_t kSpmiCnfgBase = 0x0c42d000ULL;
-constexpr uint64_t kSpmiChnBase = 0x0c500000ULL;
+constexpr uint64_t kSpmiObsBase  = 0x0c440000ULL;
+constexpr uint64_t kSpmiChnBase  = 0x0c500000ULL;
+constexpr uint64_t kGccEusb2Bcr  = 0x00112000ULL;
+constexpr uint64_t kEusb2PhyBase = 0x088e3000ULL;
 constexpr uint32_t kUsbIrq = 133u + 32u; // GIC SPI 133 -> INTID 165
 constexpr uint32_t kUsbSid = 0x40u;
 // /arm-io translates intc's 0x100000 offset through its 0x17000000 range.
@@ -126,9 +129,61 @@ bool spmiWriteByte(volatile uint32_t *chn, uint8_t off, uint8_t val)
     return spmiWait(chn);
 }
 
+struct Eusb2MaskWrite {
+    uint16_t off;
+    uint8_t mask;
+    uint8_t val;
+};
+
+/* Matches Lenovo TB710FU phy-msm-snps-eusb2.ko msm_eusb2_phy_init (38.4 MHz refclk, 0x58=0x02 CMN_CTRL_OVERRIDE_EN) */
+static constexpr Eusb2MaskWrite kEusb2PhyInit38p4M[] = {
+    {0x094, 0x02, 0x02}, {0x050, 0x02, 0x02}, {0x054, 0x09, 0x09},
+    {0x130, 0x04, 0x04}, {0x098, 0x40, 0x00}, {0x0b8, 0x01, 0x01},
+    {0x054, 0x70, 0x40}, {0x05c, 0xff, 0xc8}, {0x060, 0xff, 0x00},
+    {0x058, 0xfe, 0x02}, {0x068, 0xfc, 0x20}, {0x068, 0x03, 0x01},
+    {0x06c, 0x1f, 0x10}, {0x070, 0x07, 0x00}, {0x06c, 0xc0, 0x40},
+    {0x064, 0x10, 0x10}, {0x07c, 0x07, 0x00}, {0x07c, 0x60, 0x40},
+    {0x07c, 0x18, 0x08}, {0x078, 0x38, 0x18}, {0x078, 0xc0, 0x00},
+    {0x064, 0x0c, 0x0c}, {0x03c, 0x01, 0x01}, {0x054, 0x02, 0x02},
+    {0x054, 0x04, 0x00}, {0x050, 0x02, 0x00}, {0x064, 0x08, 0x00},
+    {0x094, 0x02, 0x00},
+};
+
+static bool spmiReadByte(volatile uint32_t *obsApid, uint8_t off, uint8_t &out)
+{
+    obsApid[0x0 / 4] = (1u << 27) | (static_cast<uint32_t>(off) << 4); // EXT_READL, 1 byte
+    barrier();
+    if (!spmiWait(obsApid)) return false;
+    out = static_cast<uint8_t>(obsApid[0x18 / 4] & 0xffu);
+    return true;
+}
+
+static void reinitSnpsEusb2Phy()
+{
+    MmioRegion bcr = {}, phy = {};
+    if (mapMmio(bcr, kGccEusb2Bcr, 0x1000) && mapMmio(phy, kEusb2PhyBase, 0x1000)) {
+        bcr.va[0] = bcr.va[0] | 1u;
+        barrier();
+        IODelay(150);
+        bcr.va[0] = bcr.va[0] & ~1u;
+        barrier();
+        IODelay(20);
+        for (size_t i = 0; i < sizeof(kEusb2PhyInit38p4M) / sizeof(kEusb2PhyInit38p4M[0]); ++i) {
+            const auto &e = kEusb2PhyInit38p4M[i];
+            const uint32_t cur = phy.va[e.off / 4u];
+            phy.va[e.off / 4u] = (cur & ~static_cast<uint32_t>(e.mask)) |
+                                 (static_cast<uint32_t>(e.val) & static_cast<uint32_t>(e.mask));
+            barrier();
+        }
+        IODelay(1500);
+    }
+    unmapMmio(phy);
+    unmapMmio(bcr);
+}
+
 bool repeaterSetHostMode(bool host)
 {
-    MmioRegion core = {}, cnfg = {}, chn = {};
+    MmioRegion core = {}, cnfg = {}, chn = {}, obs = {};
     if (!mapMmio(core, kSpmiCoreBase, 0x3000) || !mapMmio(cnfg, kSpmiCnfgBase, 0x2000)) {
         unmapMmio(core);
         unmapMmio(cnfg);
@@ -143,18 +198,34 @@ bool repeaterSetHostMode(bool host)
         if (apid < 0 || owner == 0) apid = static_cast<int>(i);
     }
     bool ok = false;
+    uint8_t rptrSt = 0u;
     if (apid >= 0 && mapMmio(chn, kSpmiChnBase + 0x1000ULL * static_cast<uint64_t>(apid), 0x1000)) {
-        if (host) {
-            /* Refresh Lenovo TB710FU PM8550B eUSB2 tuning (dtbo_12: 0x51=0x08, 0x54=0x03, 0x57=0x05) */
-            (void)spmiWriteByte(chn.va, 0x46u, 0x80u);
-            (void)spmiWriteByte(chn.va, 0x51u, 0x08u);
-            (void)spmiWriteByte(chn.va, 0x54u, 0x03u);
-            (void)spmiWriteByte(chn.va, 0x57u, 0x05u);
-        }
+        /* Matches msm_eusb2_repeater_reset_and_init + eusb2_repeater_reset + eusb2_repeater_init:
+         * 1. Pulse repeater EN_CTL (0xfd46) 0x00 -> 0x80 so stale Device/Host HS state clears cleanly.
+         * 2. Program TB710FU dtbo_12 repeater tuning (0x51=0x08, 0x54=0x03, 0x57=0x05) + 19.2M clock force.
+         * 3. Wait for RPTR_STATUS (0xfd08 bit 7) READY, then BCR-reset & re-init SNPS eUSB2 PHY (0x088e3000). */
+        (void)spmiWriteByte(chn.va, 0x46u, 0x00u);
+        IODelay(100);
+        (void)spmiWriteByte(chn.va, 0x46u, 0x80u);
+        IODelay(100);
+        (void)spmiWriteByte(chn.va, 0x51u, 0x08u);
+        (void)spmiWriteByte(chn.va, 0x54u, 0x03u);
+        (void)spmiWriteByte(chn.va, 0x57u, 0x05u);
         const uint8_t force = host ? (1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
         ok = spmiWriteByte(chn.va, 0xe8u, force) && spmiWriteByte(chn.va, 0xedu, force);
-        printf("TB710FU OTG: PM8550B clock force=%02x ok=%u\n", force, ok ? 1u : 0u);
+        const uint64_t obsBytes = 0x20ULL * (static_cast<uint64_t>(apid) + 1ULL);
+        if (mapMmio(obs, kSpmiObsBase, (obsBytes < 0x1000ULL) ? 0x1000ULL : obsBytes)) {
+            volatile uint32_t *obsApid = obs.va + (0x20u * static_cast<uint32_t>(apid)) / 4u;
+            for (unsigned p = 0; p < 50u; ++p) {
+                if (spmiReadByte(obsApid, 0x08u, rptrSt) && (rptrSt & 0x80u) != 0u) break;
+                IODelay(20);
+            }
+        }
+        reinitSnpsEusb2Phy();
+        printf("TB710FU OTG: PM8550B repeater+eUSB2 reset host=%u force=%02x rptr_st=%02x ok=%u\n",
+               host ? 1u : 0u, force, rptrSt, ok ? 1u : 0u);
     }
+    unmapMmio(obs);
     unmapMmio(chn);
     unmapMmio(cnfg);
     unmapMmio(core);
@@ -399,6 +470,28 @@ static void comboSupplyReleaseLocked(uint32_t bit)
 
 #include "Tb710fuWcdUsbss.h"
 #include "Tb710fuUsb3Phy.h"
+
+static bool configureHostLink(volatile uint32_t *g, volatile uint32_t *qs, bool host, bool gen1);
+
+/* Cleanly release SuperSpeed USB3 back to UTMI while keeping xHCI USB 2.0 Host & PD charging alive,
+ * so a 4-lane direct Type-C monitor (Pin C/E, mux=2) can switch QMP Combo PHY into 4-lane DP_ONLY (0x02). */
+static void otgReleaseUsb3ForDp4Lane()
+{
+    if (!Usb3Phy::state.ready) return;
+    MmioRegion gbl = {}, scratch = {};
+    if (mapMmio(gbl, kDwc3GlobalBase, 0x2000) && mapMmio(scratch, kQscratchBase & ~0xfffULL, 0x1000)) {
+        volatile uint32_t *qs = scratch.va + ((kQscratchBase & 0xfffULL) / 4);
+        if ((gbl.va[0x120 / 4] >> 16) == 0x3331u) {
+            (void)configureHostLink(gbl.va, qs, false, true);
+        }
+        (void)selectPipeClock(qs, false);
+    }
+    unmapMmio(scratch);
+    unmapMmio(gbl);
+    Usb3Phy::stop();
+    printf("TB710FU OTG: released USB3 SuperSpeed lanes for 4-lane DisplayPort direct monitor\n");
+}
+
 #include "Tb710fuDp.h"
 
 // DWC_usb31 1.90a has a separate link register bank at 0xd000.
@@ -480,9 +573,9 @@ bool switchDwc3Role(bool host)
         barrier();
     }
     const int usb3Mode = host ? __atomic_load_n(&gUsb3Requested, __ATOMIC_ACQUIRE) : 0;
-    const bool comboPhy = (usb3Mode == 5) || (usb3Mode == 8) ||
-                          (__atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE) == 3u);
-    if (host && usb3Mode > 0 && !DpPhy::gPhy.dpOnly4Lane) {
+    const uint32_t curAltMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
+    const bool comboPhy = (usb3Mode == 5) || (usb3Mode == 8) || (curAltMux == 3u);
+    if (host && usb3Mode > 0 && !DpPhy::gPhy.dpOnly4Lane && curAltMux != 2u) {
         // Clear UX_EXIT_PX (bit 27) and SUSPHY (bit 17) before PHY init per Linux dwc3_ss_phy_setup.
         gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
         barrier();

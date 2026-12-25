@@ -438,7 +438,9 @@ static void test_board_power(void)
     assert(tb710fu_cdc_phy_init[7].offset == 0x5cu);
     assert(tb710fu_cdc_phy_init[7].value == 0xc8u);
     assert(tb710fu_cdc_phy_init[8].offset == 0x60u);
-    assert(tb710fu_cdc_phy_init[8].mask == 0x0fu);
+    assert(tb710fu_cdc_phy_init[8].mask == 0xffu);
+    assert(tb710fu_cdc_phy_init[9].offset == 0x58u);
+    assert(tb710fu_cdc_phy_init[9].value == 0x02u);
     assert(tb710fu_cdc_phy_init[27].offset == 0x94u);
     assert(tb710fu_cdc_phy_init[27].value == 0);
     assert(tb710fu_cdc_masked_value(0xa5a500ffu, 0x0fu, 0x05u) ==

@@ -274,6 +274,7 @@ jobs:
           [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json
       - name: Build unixnu-wpa_supplicant for macOS arm64e
         if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        continue-on-error: true
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)

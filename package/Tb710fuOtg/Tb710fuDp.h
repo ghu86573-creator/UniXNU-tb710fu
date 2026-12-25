@@ -150,10 +150,7 @@ static inline void wr(uint32_t off, uint32_t v) { gDp.dp.va[off / 4u] = v; barri
 
 static void auxClearHwIrq() {
     if (!gDp.mapped || !DpPhy::gPhy.auxClkOn) return;
-    (void)rd(kAux + kRegAuxPhyIntSt);
-    wr(kAux + kRegAuxPhyIntClr, 0x1fu);
-    wr(kAux + kRegAuxPhyIntClr, 0x9fu);
-    wr(kAux + kRegAuxPhyIntClr, 0x00u);
+    DpPhy::clearAuxHwIrq();
     const uint32_t st = rd(kAhb + kRegIntrStatus) & kIntrAuxAll;
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 }
@@ -1108,6 +1105,13 @@ static void runBringupLocked() {
     const bool reverse = (gDp.orientation == 1u);
     /* Pin assignment C(3)/E(5) or muxCtrl==2 = 4 lanes DP-only; D(4)/F(6) or muxCtrl==3 = 2 lanes USB3+DP */
     const bool dpOnly4Lane = (gDp.muxCtrl == 2u) || (gDp.pinAssignment == 3u) || (gDp.pinAssignment == 5u);
+
+    /* If a full-featured Type-C direct monitor negotiated 4-lane DP-only while USB3 SuperSpeed
+     * was tentatively started on Host entry, cleanly release USB3 back to UTMI so QMP Combo PHY
+     * can enter 4-lane DP_ONLY (0x02) while keeping USB 2.0 Host & PD charging alive! */
+    if (dpOnly4Lane && Usb3Phy::state.ready) {
+        otgReleaseUsb3ForDp4Lane();
+    }
 
     /* Route SBU1/SBU2 through WCD9395 to SM8650 DP_AUXP/DP_AUXM (no-op if already set!) */
     (void)WcdUsbss::setDpAux(true, reverse);

@@ -23,17 +23,26 @@ constexpr uint32_t kTlmmOpenDrainHigh = kTlmmPullUp; /* func=0, OE=0, internal p
 constexpr uint32_t kTlmmDriveLow      = kTlmmOeBit;  /* func=0, OE=1, drive 0 */
 
 /* WCD939x USBSS paged registers (page = reg >> 8 written to reg 0x00) */
+constexpr uint16_t kRegPmpEn         = 0x001u;
 constexpr uint16_t kRegPmpOut1       = 0x002u;
+constexpr uint16_t kRegRcoMisc1      = 0x01eu;
 constexpr uint16_t kRegRcoMisc2      = 0x01fu;
 constexpr uint16_t kRegDpDnMisc1     = 0x020u;
+constexpr uint16_t kRegDpDnMisc2     = 0x021u;
 constexpr uint16_t kRegDpEn          = 0x022u;
+constexpr uint16_t kRegMg1En         = 0x024u;
 constexpr uint16_t kRegMg1Bias       = 0x025u;
 constexpr uint16_t kRegMg1Misc       = 0x027u;
+constexpr uint16_t kRegMg2En         = 0x028u;
 constexpr uint16_t kRegMg2Bias       = 0x029u;
 constexpr uint16_t kRegMg2Misc       = 0x02bu;
 constexpr uint16_t kRegPmpMisc1      = 0x02cu;
+constexpr uint16_t kRegAudLeftSwSlow = 0x03du;
+constexpr uint16_t kRegAudRightSwSlow= 0x043u;
+constexpr uint16_t kRegSwBiasCtl     = 0x063u;
 constexpr uint16_t kRegDispAuxpThr   = 0x080u;
 constexpr uint16_t kRegDispAuxpCtl   = 0x081u;
+constexpr uint16_t kRegDispAuxmThr   = 0x082u;
 constexpr uint16_t kRegCpldoCtl2     = 0x0a1u;
 
 constexpr uint16_t kRegSwSettingsEn  = 0x403u;
@@ -43,6 +52,8 @@ constexpr uint16_t kRegSwStatus1     = 0x407u;
 constexpr uint16_t kRegFuncEnable    = 0x413u;
 constexpr uint16_t kRegEqualizer1    = 0x415u;
 constexpr uint16_t kRegUsbSsCntl     = 0x419u;
+constexpr uint16_t kRegSwEnableCtrl  = 0x433u;
+constexpr uint16_t kRegRevId         = 0x439u;
 
 struct State {
     IOLock *lock;
@@ -306,13 +317,34 @@ static bool ensureCommonLocked(const GpioSession &s) {
                cntl, swEn, swSel);
     }
 
-    /* wcd_usbss_pd_pu_enable */
-    (void)updateBits(s, kRegPmpOut1,  0x20u, 0x00u);
-    (void)updateBits(s, kRegPmpMisc1, 0x20u, 0x00u);
-    (void)updateBits(s, kRegRcoMisc2, 0x01u, 0x01u);
-    (void)updateBits(s, kRegDpEn,     0x01u, 0x01u);
-    (void)updateBits(s, kRegMg1Bias,  0x01u, 0x01u);
-    (void)updateBits(s, kRegMg2Bias,  0x01u, 0x01u);
+    /* wcd_usbss_probe + wcd_usbss_switch_update_defaults (essential on cold UEFI->macOS boot!) */
+    (void)updateBits(s, kRegSwBiasCtl,   0x77u, 0x77u);
+    (void)updateBits(s, kRegRcoMisc1,    0x0eu, 0x08u);
+    (void)updateBits(s, kRegDpDnMisc2,   0x0eu, 0x08u);
+    (void)updateBits(s, kRegDispAuxpCtl, 0x07u, 0x01u);
+    (void)updateBits(s, kRegDispAuxpThr, 0xe0u, 0xe0u);
+    (void)updateBits(s, kRegDispAuxmThr, 0xe0u, 0xe0u);
+    (void)updateBits(s, kRegMg1En,       0x0cu, 0x0cu);
+    (void)updateBits(s, kRegMg2En,       0x0cu, 0x0cu);
+    uint8_t revId = 0u;
+    if (readReg(s, kRegRevId, revId) && revId == 0x01u) {
+        (void)updateBits(s, kRegMg1En,   0x02u, 0x00u);
+        (void)updateBits(s, kRegMg2En,   0x02u, 0x00u);
+        (void)updateBits(s, kRegPmpOut1, 0x40u, 0x00u);
+    }
+
+    /* wcd_usbss_pd_pu_enable + master switch matrix enable (0x433) */
+    (void)updateBits(s, kRegPmpOut1,     0x20u, 0x00u);
+    (void)updateBits(s, kRegPmpMisc1,    0x20u, 0x00u);
+    (void)updateBits(s, kRegRcoMisc2,    0x01u, 0x01u);
+    (void)updateBits(s, kRegDpEn,        0x01u, 0x01u);
+    (void)updateBits(s, kRegMg1Bias,     0x09u, 0x09u);
+    (void)updateBits(s, kRegMg2Bias,     0x09u, 0x09u);
+    (void)updateBits(s, kRegSwEnableCtrl,0x01u, 0x01u);
+    (void)writeReg(s, kRegPmpEn,          0x00u);
+    (void)writeReg(s, kRegAudRightSwSlow, 0x00u);
+    (void)writeReg(s, kRegAudLeftSwSlow,  0x00u);
+    (void)updateBits(s, kRegSwSettingsEn, 0x87u, 0x80u);
 
     /* Exit standby if STANDBY_STATE (bit 4) was asserted, and select USB_SS_MODE_USB (5) */
     if ((cntl & 0x10u) != 0u) {
@@ -321,12 +353,13 @@ static bool ensureCommonLocked(const GpioSession &s) {
     }
     (void)updateBits(s, kRegUsbSsCntl, 0x17u, 0x05u);
 
-    /* wcd_usbss_update_reg_init: manual switch source + 2x dynamic boost + CPLDO */
+    /* wcd_usbss_update_reg_init: manual switch source + 2x dynamic boost + CPLDO, EQ1 bit 7 = 0 */
     (void)updateBits(s, kRegFuncEnable, 0x03u, 0x01u);
     (void)updateBits(s, kRegDpDnMisc1,  0x09u, 0x09u);
     (void)updateBits(s, kRegMg1Misc,    0x24u, 0x24u);
     (void)updateBits(s, kRegMg2Misc,    0x24u, 0x24u);
     (void)updateBits(s, kRegCpldoCtl2,  0xffu, 0xffu);
+    (void)updateBits(s, kRegEqualizer1, 0x80u, 0x00u);
     gWcd.commonReady = true;
     return true;
 }
@@ -348,12 +381,14 @@ static bool setUsbHost(bool enable) {
             (void)updateBits(s, kRegSwSelect1, 0x01u, 0x00u);
             /* Preserve DP_AUX bits [7:6], clear audio [1:0], route DNL->DN (1<<4) | DPR->DP (1<<2) = 0x14 */
             (void)updateBits(s, kRegSwSelect0, 0x3fu, 0x14u);
-            /* DEVICE_ENABLE (0x80) | DNL (0x10) | DPR (0x08), clear audio [2:0], preserve DP_AUX [6:5] */
-            ok = updateBits(s, kRegSwSettingsEn, 0x9fu, 0x98u) &&
-                 updateBits(s, kRegEqualizer1, 0x80u, 0x80u);
+            /* Enable DNL (0x10) | DPR (0x08), clear audio [2:0], preserve DEVICE_ENABLE [7] & DP_AUX [6:5];
+             * keep Equalizer1 bit 7 = 0 matching wcd_usbss_update_reg_init (PM8550B already equalizes eUSB2). */
+            ok = updateBits(s, kRegSwSettingsEn, 0x1fu, 0x18u) &&
+                 updateBits(s, kRegEqualizer1, 0x80u, 0x00u);
         } else {
             /* Keep DPR/DNL closed for peripheral CDC mode (matching factory standby_enable=0 behavior) */
-            ok = updateBits(s, kRegSwSettingsEn, 0x98u, 0x98u);
+            ok = updateBits(s, kRegSwSettingsEn, 0x18u, 0x18u) &&
+                 updateBits(s, kRegEqualizer1, 0x80u, 0x00u);
         }
         if (ok) {
             gWcd.usbHostActive = enable;
@@ -387,10 +422,11 @@ static bool setDpAux(bool enable, bool reverse) {
         if (enable) {
             (void)updateBits(s, kRegDispAuxpCtl, 0x07u, 0x01u);
             (void)updateBits(s, kRegDispAuxpThr, 0xe0u, 0xe0u);
-            /* Break-before-make ONLY on DP AUX bits [6:5], never touching USB D+/D- bits [4:3]! */
+            (void)updateBits(s, kRegDispAuxmThr, 0xe0u, 0xe0u);
+            /* Break-before-make ONLY on DP AUX bits [6:5], matching wcd_usbss_display_port_switch_update */
             (void)updateBits(s, kRegSwSettingsEn, 0x60u, 0x00u);
             (void)updateBits(s, kRegSwSelect0, 0xc0u, reverse ? 0x80u : 0x40u);
-            ok = updateBits(s, kRegSwSettingsEn, 0xe0u, 0xe0u);
+            ok = updateBits(s, kRegSwSettingsEn, 0x60u, 0x60u);
             IODelay(50);
             if (ok) {
                 gWcd.dpAuxActive = true;

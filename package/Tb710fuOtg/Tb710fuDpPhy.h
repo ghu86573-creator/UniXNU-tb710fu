@@ -46,10 +46,21 @@ constexpr uint32_t kPhyAuxCfg7 = 0x03cu;
 constexpr uint32_t kPhyAuxCfg8 = 0x040u;
 constexpr uint32_t kPhyAuxCfg9 = 0x044u;
 constexpr uint32_t kPhyAuxIntMask = 0x054u;
+constexpr uint32_t kPhyAuxIntClear = 0x058u;
 constexpr uint32_t kPhyVcoDiv = 0x070u;
 constexpr uint32_t kPhyTx0Tx1LaneCtl = 0x078u;
 constexpr uint32_t kPhyTx2Tx3LaneCtl = 0x09cu;
+constexpr uint32_t kPhySpare0 = 0x0c8u;
+constexpr uint32_t kPhyAuxIntStatus = 0x0e0u;
 constexpr uint32_t kPhyStatus = 0x0e4u;
+
+/* DP_PHY_PD_CTL (dp_phy + 0x18) bits per Qualcomm QMP DP PHY v6 & msm_drm.ko dp_catalog_aux_setup_v420:
+ *   0x01 = DP_PWRDN, 0x02 = PSR_PWRDN, 0x04 = AUX_PWRDN,
+ *   0x08 = LANE_0_1_PWRDN, 0x10 = LANE_2_3_PWRDN, 0x20 = PLL_PWRDN, 0x40 = DP_CLAMP_EN.
+ *   AUX + PLL un-clamped base value = 0x67 (missing 0x40 DP_CLAMP_EN leaves PHY clamped in power-down!). */
+constexpr uint32_t kPdCtlAuxBase   = 0x67u;
+constexpr uint32_t kPdCtlLane01    = 0x08u;
+constexpr uint32_t kPdCtlLane23    = 0x10u;
 
 /* QSERDES V6 COM (relative to kOffSerdes) */
 constexpr uint32_t kComBiasEnClkbuf = 0xdcu;
@@ -233,6 +244,15 @@ static bool ensureMappedLocked() {
     return true;
 }
 
+/* Matches dp_catalog_aux_clear_hw_int_v420 on QMP DP PHY v6 (dp_phy + 0xe0 / dp_phy + 0x58) */
+static void clearAuxHwIrq() {
+    if (!gPhy.mapped || !gPhy.auxClkOn) return;
+    (void)rd(gPhy.qmp, kOffDpPhy + kPhyAuxIntStatus);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClear, 0x1fu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClear, 0x9fu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClear, 0x00u);
+}
+
 /* Park DISP_CC PIXEL0 RCG back onto BI_TCXO (src_sel=0, mode=0, hid_div=1) while DP PLL is still alive */
 static void stopPixelClockLocked() {
     if (!gPhy.mapped) return;
@@ -270,8 +290,8 @@ static void stopLinkAndStream() {
     if (gComboPhyLock) IOLockLock(gComboPhyLock);
     stopLinkClocksLocked();
     if (gPhy.mapped && gPhy.auxReady) {
-        /* Keep AUX bias Powered (0x3d), power down TX lanes & PLL lock state */
-        wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
+        /* Keep AUX + PLL bias un-clamped (0x67), power down TX lanes & PLL lock state */
+        wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, kPdCtlAuxBase);
     }
     gPhy.pllReady = false;
     gPhy.linkRateMbps = 0u;
@@ -348,10 +368,10 @@ static bool initAuxLocked(bool reverse, bool dpOnly4Lane) {
         rmw(gPhy.qmp, kOffCom + kComSwReset, 0x01u, 0x00u);
     }
 
-    /* qmp_v4_dp_aux_init (matches dtbo_0.dts qcom,aux-cfg0..9-settings) */
+    /* dp_catalog_aux_setup_v420 + qmp_v4_dp_aux_init (0x67 enables DP_CLAMP_EN + AUX_PWRDN + PSR_PWRDN + PLL_PWRDN!) */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
     IODelay(20);
-    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
+    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, kPdCtlAuxBase);
     wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x17u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x00u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
@@ -421,8 +441,8 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
     default: return false;
     }
 
-    /* Reset DP PHY PLL power state while keeping AUX alive */
-    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
+    /* Reset DP PHY PLL power state while keeping AUX un-clamped (0x67) */
+    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, kPdCtlAuxBase);
     IODelay(100);
 
     writeTbl(gPhy.qmp, kOffSerdes, kSerdesCommon, sizeof(kSerdesCommon) / sizeof(kSerdesCommon[0]));
@@ -432,12 +452,13 @@ static bool configureLinkLocked(uint32_t linkRateMbps, uint32_t lanes, bool reve
 
     setSwingPreLocked(linkRateMbps, 0u, 0u);
 
-    /* qmp_v456_configure_dp_phy */
+    /* qmp_v456_configure_dp_phy + dp_catalog_ctrl_phy_lane_cfg_v420 */
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg1, 0x0fu);
-    uint32_t pdCtl = 0x3du; /* PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN */
-    if (lanes == 4u || reverse) pdCtl |= 0x02u; /* LANE_0_1_PWRDN */
-    if (lanes == 4u || !reverse) pdCtl |= 0x04u; /* LANE_2_3_PWRDN */
+    uint32_t pdCtl = kPdCtlAuxBase; /* 0x67: DP_PWRDN | PSR_PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN */
+    if (lanes == 4u || reverse) pdCtl |= kPdCtlLane01;  /* 0x08: LANE_0_1_PWRDN */
+    if (lanes == 4u || !reverse) pdCtl |= kPdCtlLane23; /* 0x10: LANE_2_3_PWRDN */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, pdCtl);
+    wr(gPhy.qmp, kOffDpPhy + kPhySpare0, (reverse ? 0x20u : 0x10u) | (lanes & 0x0fu));
     /* On 4-lane DP-only mode (sm8650), qmp_combo_configure_dp_mode writes 0x4c if reverse else 0x5c */
     wr(gPhy.qmp, kOffDpPhy + kPhyMode, reverse ? 0x4cu : 0x5cu);
 

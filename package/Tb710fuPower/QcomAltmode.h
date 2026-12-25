@@ -108,6 +108,14 @@ static inline uint32_t altmode_receive(struct QcomAltmode *a, const uint8_t *dat
             a->pin_assignment = (uint8_t)(dp0 & 0x3fu);
             a->hpd_state = (uint8_t)((dp0 >> 6) & 1u);
             a->hpd_irq = (uint8_t)((dp0 >> 7) & 1u);
+            if (a->pin_assignment == 0u) {
+                a->mux_ctrl = kAltmodeMuxNoConn;
+            } else if (mux == 0u) {
+                /* Pin C(3)/E(5) = 4-lane DP-only; Pin D(4)/F(6) = 2-lane USB3+DP */
+                a->mux_ctrl = (a->pin_assignment == 3u || a->pin_assignment == 5u)
+                                  ? kAltmodeMuxDp4Ln
+                                  : kAltmodeMuxUsb3Dp;
+            }
         } else {
             a->pin_assignment = 0u;
             a->hpd_state = 0u;
