@@ -382,9 +382,10 @@ static bool setUsbHost(bool enable) {
             /* Preserve DP_AUX bits [7:6], clear audio [1:0], route DNL->DN (1<<4) | DPR->DP (1<<2) = 0x14 */
             (void)updateBits(s, kRegSwSelect0, 0x3fu, 0x14u);
             /* Enable DNL (0x10) | DPR (0x08), clear audio [2:0], preserve DEVICE_ENABLE [7] & DP_AUX [6:5];
-             * keep Equalizer1 bit 7 = 0 matching wcd_usbss_update_reg_init (PM8550B already equalizes eUSB2). */
+             * enable WCD9395 480 Mbps High-Speed Equalizer (0x415 bit 7 = 0x80) in Host mode matching
+             * factory dwc3_otg_start_host -> wcd_usbss_dpdm_switch_update(true, true) in wcd_usbss_i2c.ko! */
             ok = updateBits(s, kRegSwSettingsEn, 0x1fu, 0x18u) &&
-                 updateBits(s, kRegEqualizer1, 0x80u, 0x00u);
+                 updateBits(s, kRegEqualizer1, 0x80u, 0x80u);
         } else {
             /* Keep DPR/DNL closed for peripheral CDC mode (matching factory standby_enable=0 behavior) */
             ok = updateBits(s, kRegSwSettingsEn, 0x18u, 0x18u) &&

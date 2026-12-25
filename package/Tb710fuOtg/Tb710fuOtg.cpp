@@ -200,19 +200,19 @@ bool repeaterSetHostMode(bool host)
     bool ok = false;
     uint8_t rptrSt = 0u;
     if (apid >= 0 && mapMmio(chn, kSpmiChnBase + 0x1000ULL * static_cast<uint64_t>(apid), 0x1000)) {
-        /* Matches msm_eusb2_repeater_reset_and_init + eusb2_repeater_reset + eusb2_repeater_init:
+        /* Matches msm_eusb2_repeater_reset_and_init + eusb2_repeater_reset + eusb2_repeater_init
+         * on Lenovo TB710FU (dtbo_12.dts has NO qcom,param-override-seq — preserve PM8550B factory OTP
+         * calibration at 0xfd50..0xfd5b instead of writing generic upstream phone overrides!):
          * 1. Pulse repeater EN_CTL (0xfd46) 0x00 -> 0x80 so stale Device/Host HS state clears cleanly.
-         * 2. Program TB710FU dtbo_12 repeater tuning (0x51=0x08, 0x54=0x03, 0x57=0x05) + 19.2M clock force.
+         * 2. Configure 19.2M clock force (0xfde8 / 0xfded) for Host mode.
          * 3. Wait for RPTR_STATUS (0xfd08 bit 7) READY, then BCR-reset & re-init SNPS eUSB2 PHY (0x088e3000). */
         (void)spmiWriteByte(chn.va, 0x46u, 0x00u);
         IODelay(100);
         (void)spmiWriteByte(chn.va, 0x46u, 0x80u);
         IODelay(100);
-        (void)spmiWriteByte(chn.va, 0x51u, 0x08u);
-        (void)spmiWriteByte(chn.va, 0x54u, 0x03u);
-        (void)spmiWriteByte(chn.va, 0x57u, 0x05u);
         const uint8_t force = host ? (1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
         ok = spmiWriteByte(chn.va, 0xe8u, force) && spmiWriteByte(chn.va, 0xedu, force);
+        uint8_t t51 = 0u, t54 = 0u, t57 = 0u;
         const uint64_t obsBytes = 0x20ULL * (static_cast<uint64_t>(apid) + 1ULL);
         if (mapMmio(obs, kSpmiObsBase, (obsBytes < 0x1000ULL) ? 0x1000ULL : obsBytes)) {
             volatile uint32_t *obsApid = obs.va + (0x20u * static_cast<uint32_t>(apid)) / 4u;
@@ -220,10 +220,13 @@ bool repeaterSetHostMode(bool host)
                 if (spmiReadByte(obsApid, 0x08u, rptrSt) && (rptrSt & 0x80u) != 0u) break;
                 IODelay(20);
             }
+            (void)spmiReadByte(obsApid, 0x51u, t51);
+            (void)spmiReadByte(obsApid, 0x54u, t54);
+            (void)spmiReadByte(obsApid, 0x57u, t57);
         }
         reinitSnpsEusb2Phy();
-        printf("TB710FU OTG: PM8550B repeater+eUSB2 reset host=%u force=%02x rptr_st=%02x ok=%u\n",
-               host ? 1u : 0u, force, rptrSt, ok ? 1u : 0u);
+        printf("TB710FU OTG: PM8550B repeater+eUSB2 reset host=%u force=%02x rptr_st=%02x tune=%02x/%02x/%02x ok=%u\n",
+               host ? 1u : 0u, force, rptrSt, t51, t54, t57, ok ? 1u : 0u);
     }
     unmapMmio(obs);
     unmapMmio(chn);
@@ -595,6 +598,9 @@ static bool configureHostLink(volatile uint32_t *g, volatile uint32_t *qs, bool 
     if (e != wantE) extra = wantE;
     barrier();
     const uint32_t afterC = clock, afterE = extra, afterL = ll;
+    if (!host) {
+        st.linkConfigured = false;
+    }
     printf("TB710FU OTG: link host=%u clk=%08x->%08x extra=%08x->%08x ll=%08x->%08x lfps=%08x->%08x ltssm=%08x\n",
            host ? 1u : 0u, c, afterC, e, afterE, l, afterL, t, lfps, g[kLinkDebug]);
     return !(((afterC ^ wantC) & forceUtmi) | ((afterE ^ wantE) & disableSS) |
@@ -691,8 +697,21 @@ bool switchDwc3Role(bool host)
         barrier();
     }
 
-    // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, clear UX_EXIT_PX + SUSPHY
-    gbl.va[0x200 / 4] = gbl.va[0x200 / 4] & ~((1u << 6) | (1u << 8));
+    // Matches factory dwc3_otg_start_host (0x73f0..0x7440 in dwc3-msm.ko):
+    // TB710FU DTB has snps,dis_u2_susphy_quirk (SUSPHY bit 6 = 0) and does NOT set
+    // snps,dis_enblslpm_quirk, so Host mode sets GUSB2PHYCFG.ENBLSLPM (bit 8 = 1)
+    // alongside GUCTL1.RESUME_OPMODE_HS_HOST (bit 8 = 1), and pulses PHYSOFTRST (bit 31)
+    // before XHCI starts to synchronize UTMI after eUSB2 PHY re-init.
+    if (host) {
+        gbl.va[0x200 / 4] = gbl.va[0x200 / 4] | (1u << 31);
+        barrier();
+        IODelay(100);
+        gbl.va[0x200 / 4] = (gbl.va[0x200 / 4] & ~((1u << 31) | (1u << 6))) | (1u << 8);
+        barrier();
+        IODelay(100);
+    } else {
+        gbl.va[0x200 / 4] = gbl.va[0x200 / 4] & ~((1u << 6) | (1u << 8));
+    }
     gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
     barrier();
 
@@ -1602,7 +1621,8 @@ static OtgRole enterHostMode()
             const uint32_t gctlBefore = gbl.va[0x110 / 4];
             const uint32_t gsbusBefore = gbl.va[0x100 / 4];
             const uint32_t guctlBefore = gbl.va[0x12c / 4];
-            gbl.va[0x200 / 4] = u2Before & ~((1u << 6) | (1u << 8));
+            // Keep SUSPHY (bit 6) = 0 and ENBLSLPM (bit 8) = 1 in Host mode post-HCRST matching dwc3_otg_start_host.
+            gbl.va[0x200 / 4] = (u2Before & ~(1u << 6)) | (1u << 8);
             // Keep SUSPHY clear unless mode 7 explicitly tests post-start SUSPHY,
             // and re-apply LU3LFPSRXTIM (300 ns U3 exit handshake) after HCRST.
             const uint32_t suspend = Usb3Phy::state.suspendAfterStart ? (1u << 17) : 0u;
@@ -1653,6 +1673,22 @@ static OtgRole enterHostMode()
                        first, gbl.va[kLinkDebug], delta, states, portStates, events,
                        Usb3Phy::read(Usb3Phy::state.phy, Usb3Phy::kPcsStatus), qs[0x58 / 4],
                        gbl.va[0x11c / 4], qs[kExtraInput], gbl.va[kLinkControl]);
+                // Matches dwc3_msm_host_notifier -> dwc3_msm_host_ss_powerdown() (0x88f8 in dwc3-msm.ko):
+                // When a USB 2.0-only DP Alt-Mode dock (e.g. HS7250 4-port HS Hub + HDMI, mux=3) connects on
+                // USB2 Port 1 while SS Port 2 stays in Rx.Detect (PLS=5, CCS=0, zero LTSSM activity), switch
+                // DWC3 core clock from QMP pipe_clk onto clean eUSB2 utmi_clk so DP PLL training on QMP Combo
+                // PHY is 100% isolated from USB 2.0 High-Speed Hub transactions!
+                const uint32_t curP1 = op[0x400 / 4], curP2 = op[0x410 / 4];
+                const uint32_t curMux = __atomic_load_n(&gAltModeMux, __ATOMIC_ACQUIRE);
+                if (curMux == 3u && (curP1 & 1u) != 0u && (curP2 & 1u) == 0u &&
+                    ((curP2 >> 5) & 0xfu) == 5u && delta == 0u) {
+                    if ((gbl.va[0x120 / 4] >> 16) == 0x3331u) {
+                        (void)configureHostLink(gbl.va, qs, false, true);
+                    }
+                    (void)selectPipeClock(qs, false);
+                    printf("TB710FU OTG: isolated DWC3 onto UTMI clock for USB2-only DP dock (qs=%08x extra=%08x)\n",
+                           qs[0x8 / 4], qs[kExtraInput]);
+                }
             } else {
                 IOSleep(50);
             }
