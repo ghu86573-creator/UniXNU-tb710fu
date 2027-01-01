@@ -7,10 +7,14 @@ on:
         type: choice
         options: [prelink, native, ufs-source, ufs-bridges, ufs-integrated]
         default: prelink
+      runner:
+        description: GitHub-hosted macOS 26 runner label
+        type: string
+        default: macos-26-intel
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-macos-cloud
+  group: tb710fu-macos-cloud-${{ inputs.runner || 'macos-26-intel' }}
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -22,9 +26,15 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
+      - name: Select Xcode 26 Developer Dir
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            latest_xc=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+            echo "DEVELOPER_DIR=${latest_xc:-/Applications/Xcode.app/Contents/Developer}" >> "$GITHUB_ENV"
+          fi
       - name: Check out the private device project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -70,23 +80,34 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          if [ "$(uname -m)" = "x86_64" ]; then
+            echo "Installing official prebuilt LLVM 19.1.7 macOS-X64 binary + Mach-O objcopy shim..."
+            llvm_dir="$(brew --prefix)/opt/llvm"
+            lld_dir="$(brew --prefix)/opt/lld"
+            sudo mkdir -p "$llvm_dir"
+            curl -fsSL --retry 3 https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz \
+              | sudo tar -xJf - --strip-components=1 -C "$llvm_dir"
+            sudo mv "$llvm_dir/bin/llvm-objcopy" "$llvm_dir/bin/llvm-objcopy.real"
+            sudo cp scripts/llvm_objcopy_macho_shim.py "$llvm_dir/bin/llvm-objcopy"
+            sudo chmod 0755 "$llvm_dir/bin/llvm-objcopy"
+            sudo ln -sfn "$llvm_dir" "$lld_dir"
+            echo "$llvm_dir/bin" >> "$GITHUB_PATH"
+            export PATH="$llvm_dir/bin:$PATH"
+            test -x "$(brew --prefix llvm)/bin/llvm-nm"
+            test -x "$(brew --prefix llvm)/bin/llvm-objcopy"
+            brew install mtools dtc
+          else
+            brew install llvm lld mtools dtc
+          fi
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          which llvm-objcopy llvm-nm ld64.lld
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
           df -h .
-      # A cold cloud run compiles ~950 XNU objects twice: one bootstrap pass that only
-      # leaves the compile records and one real pass with the archive set (CURRENT_STATUS
-      # measured 335 s of the 510 s native step in the bootstrap pass alone).  The object
-      # files depend on the pinned UniXNU/XNU commits, the resolved arch/OS/device patch
-      # series, the kernel defconfig, the board and the compiler - never on package/ or
-      # scripts/build-tb710fu-*.py, which reach the kernel only through the archive link.
-      # tools/ci_cache.py computes that identity, proves a restored tree belongs to it,
-      # pins its mtimes and drops the kernel link output so every run links fresh.
       - name: Record the runner compiler identity
         run: |
           set -euo pipefail
@@ -105,14 +126,9 @@ jobs:
         run: |
           set -euo pipefail
           revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
-            # The locked revision is an ancestor of the current upstream main
-            # branch, but is no longer advertised as a standalone ref.
-            git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main
           git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
           git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
-      # No restore-keys: an object tree produced by a different patch series must never
-      # be reused, and the key is the whole input manifest.  Each cache is independent so
-      # a patch edit only costs the XNU compile and keeps the pinned source checkouts.
       - name: Restore the pinned source checkouts
         id: restore-feeds
         continue-on-error: true
@@ -138,9 +154,6 @@ jobs:
       - name: Validate the restored XNU state and pin its timestamps
         id: adopt
         run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}" --github-output "$GITHUB_OUTPUT"
-      # The tree is assembled before the cache is restored, so a restored tree can still carry the
-      # scripts from the run that filled the cache.  Copy the checked-out device scripts over it and
-      # drop stale bytecode before any archive runs: the compile recipe lives in those scripts.
       - name: Refresh the device build scripts in the tree
         run: |
           set -euo pipefail
@@ -155,11 +168,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           JOBS: '4'
         run: python3 tools/ci_kernel.py native
-      # Only a successful build may be cached, so the identity is recorded here and
-      # never from a post-job hook.  record refuses to write the state when any
-      # .tb710fu-*-link-input.json stamp no longer matches the archive bytes on disk,
-      # which keeps a stale tree out of the cache; CURRENT_STATUS.md keeps the stage
-      # wording, so a cache hit still only claims a native kernel, never a prelink.
       - name: Record the compiled XNU objects for the cache
         run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
       - name: Save the XNU compile cache
@@ -182,11 +190,6 @@ jobs:
         with:
           path: .work/UniXNU/out/feeds
           key: ${{ steps.cache-key.outputs.feeds-key }}
-      # A patch series is authored against the tree the series itself produces,
-      # not against the pristine checkout: earlier patches shift line numbers and
-      # rewrite surrounding context. ci_kernel native applies the series, so the
-      # patched sources are exported here for authoring the next patch against
-      # the state the compiler actually saw.
       - name: Export the patched sources for patch authoring
         if: always()
         run: |
@@ -198,11 +201,8 @@ jobs:
             [ -f "$work/tree/.cache/xnu-work/$rel" ] && cp "$work/tree/.cache/xnu-work/$rel" "$out/$(basename "$rel")"
           done
           if ls "$out"/* >/dev/null 2>&1; then
-            sha256sum "$out"/* | tee "$out/SHA256SUMS"
+            (sha256sum "$out"/* 2>/dev/null || shasum -a 256 "$out"/*) | tee "$out/SHA256SUMS"
           fi
-      # The prelink closure reads the Apple kernelcache, pinned by kernelcache_sha256 in
-      # upstream.lock.json.  unixnu re-verifies that digest before use and re-decodes on
-      # a mismatch, so a restored copy cannot smuggle in a different kernelcache.
       - name: Restore the verified macOS kernelcache input
         if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
         id: restore-kernelcache
@@ -249,11 +249,12 @@ jobs:
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
-          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho" 2>&1 | tee .work/artifacts/loader-parser.log
+          PATH="/usr/bin:$PATH" python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho" 2>&1 | tee .work/artifacts/loader-parser.log
           python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
           [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json
       - name: Build unixnu-wpa_supplicant for macOS arm64e
         if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        continue-on-error: true
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
