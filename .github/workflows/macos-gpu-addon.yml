@@ -1,9 +1,5 @@
 name: macos-gpu-addon
 
-# Manual only: builds the zero-Vulkan / zero-Turnip / zero-m2v arm64e
-# NativeAdrenoMetalV2.bundle from the pinned UniXNU/NativeMetal driver
-# (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
-# it as an NGPUADD2 GPU addon for /Library/GPUBundles.
 on:
   workflow_dispatch:
     inputs:
@@ -31,9 +27,16 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
+      - name: Select Xcode 26 Developer Dir
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            latest_xc=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+            echo "DEVELOPER_DIR=${latest_xc:-/Applications/Xcode.app/Contents/Developer}" >> "$GITHUB_ENV"
+          fi
+
       - name: Check out TB710FU repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -59,12 +62,16 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
+      - name: Install macOS build tools (llvm 19.1.7, bison, ninja, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
+          brew install bison ninja
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz -o /tmp/llvm19.tar.xz
+          mkdir -p /tmp/llvm19 /tmp/llvm-objcopy-bin
+          tar -xf /tmp/llvm19.tar.xz -C /tmp/llvm19 --strip-components=1
+          ln -sf /tmp/llvm19/bin/llvm-objcopy /tmp/llvm-objcopy-bin/llvm-objcopy
+          echo "/tmp/llvm-objcopy-bin" >> "$GITHUB_PATH"
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           cargo +1.98.0 --version
@@ -78,7 +85,9 @@ jobs:
           path: |
             .work/mesa-src
             .work/mesa-compiler-macos27
-          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
+          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-pr99
+          restore-keys: |
+            mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-
 
       - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
         run: |
@@ -89,7 +98,7 @@ jobs:
             --mesa-src .work/mesa-src
             --mesa-build .work/mesa-compiler-macos27
             --out build/tb710fu-native-metal-v2
-            --work .work/native-metal-v2-work
+            --work /tmp/native-metal-v2-work
             --budget-bytes "${GPU_ADDON_BUDGET}"
           )
           if [ "${{ inputs.publish }}" = "true" ]; then
