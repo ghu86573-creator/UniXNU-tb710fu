@@ -20,6 +20,7 @@ patch_series = [
   "device:patches/pre-os/series",
   "os:patches/xnu/series",
   "device:patches/xnu/core/series",
+  "device:patches/xnu/platform/series",
   "device:patches/xnu/gpu-abi/series",
 ]
 archives = [
@@ -52,41 +53,7 @@ tool = "scripts/prelink-tb710fu-kernel.py"
 [package.defconfig]
 "macos-27.3-26C5035r" = "tb710fu_macos_defconfig"
 
-[firmware]
-config = "tb710fu"
-dsc = "Platforms/Lenovo/tb710fuPkg/tb710fu.dsc"
-fd = "Build/tb710fuPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-preflight = ["scripts/check-tb710fu-firmware.py"]
-# Binaries is the Project-Silicium/Device-Binaries tree. Only the opt-in
-# TB710FU_ENABLE_UFS build reads it (Binaries/giulia holds the stock Qualcomm
-# DXE set); tools/ci_firmware.py clones it itself for --ufs and creates an
-# empty Binaries/tb710fu for the other variants, so it is deliberately NOT in
-# this submodule list (build firmware would otherwise try to re-init it and
-# collide with the materialised directory).
-submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
-patches = ["Resources/MuPatches/Gic-Spurious.patch"]
-packages = [
-  "{uefi}", "{uefi}/Platforms/Lenovo", "{tree}/package",
-  "{tree}/drivers/DarwinBoot", "{edk2}",
-  "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample",
-  # QrEncoderLib (OneSend log transfer) lives under Common/Mu/MsGraphicsPkg.
-  "{uefi}/Common/Mu/MsGraphicsPkg",
-  "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium",
-  "{uefi}/Silicium-ACPI", "{uefi}/Silicium-ACPI/Platforms/Lenovo",
-  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
-  # Board-named view of the published Qualcomm module set. tools/ci_firmware.py
-  # --ufs creates Binaries/tb710fu from the tracked Binaries/giulia tree before
-  # the build; the default gate never references it.
-  "{uefi}/Binaries/tb710fu",
-]
-
-[firmware.defines]
-# Integer model index used by the pinned canonical host builder; this board has one model.
-DEVICE_MODEL = "0"
-ENABLE_SECUREBOOT = "0"
-MEMORY_PROTECTION = "TRUE"
-SHIP_MODE = "FALSE"
-BUILDID_STRING = "tb710fu-clean-development"
+# UEFI lives in the dedicated unixnu-tb710uefi repository.
 
 # [userdata] GPT geometry measured on the device in TWRP (sgdisk --print on
 # /dev/block/sda, 4096-byte logical sectors). userdata is partition 14, the
@@ -130,16 +97,13 @@ size_mib = 86
 # Canonical macOS 27.3 Desktop boot-args (single source of truth; tools/tb710fu_bootargs.py
 # reads this list so packaging never drops battery, GPU DVFS, 60 Hz vsync, touch, or panic guards).
 kernel_args = [
-  "serial=3",
-  "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
-  "vm_compression_limit=1572864",
   "native-source-storage=1",
   "native-ufs-root=1",
   "tb710fu-cdc=1",
-  "kc-segment-release=0",
+  "kc-segment-release=1",
   "tb710fu-root-partition=unixnu",
   "smp=1",
   "armcpu-edge=1",
@@ -156,7 +120,7 @@ kernel_args = [
   "no-lc=1",
   "timebase-hz=24000000",
   "timebase-user=1",
-  "kern.maxvnodes=65536",
+  "kern.maxvnodes=98304",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
   "tb710fu-gop=1",
@@ -184,7 +148,6 @@ kernel_args = [
   "tb710fu-touch=3",
   "tb710fu-keys=1",
   "tb710fu-backlight=2",
-  "diag=1",
   "tum=g",
   "-noprogress",
   "dpu-scanout=2",
@@ -214,8 +177,12 @@ product-soc-name = "Qualcomm Snapdragon 8 Gen 3"
 partially-occluded-display = 0
 
 [payload.adt]
+# Data uses a packed seed with persistent UFS storage (data-persist=2).
+# Keep the seed mapping but omit /chosen/ephemeral-storage on macOS.
+packed_data_ramdisk = true
+persistent_data = true
 chip_id = "0x6050"
 owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
-owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000"]
+owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000", "0x880000000:0x200000"]

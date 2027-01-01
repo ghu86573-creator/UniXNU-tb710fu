@@ -25,6 +25,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "Tb710fuPenDock.h"
 
 extern "C" {
 #include "GeniI2c.h"
@@ -251,6 +252,13 @@ bool bb_read_byte(const I2cBus &b, uint8_t &out, bool sendAck)
     out = val;
     return true;
 }
+
+#include "Tb710fuPenDockIo.h"
+uint32_t gPenDockState;
+uint64_t gPenHallSample;
+// HCI reads only a six-octet comparison during a manual search. Do not
+// take the I2C lock, publish the device address, or keep it across sleep.
+uint64_t gPenSearchPeer;
 
 bool bb_xfer(I2cBus &b, uint8_t addr7, uint8_t reg, uint8_t &value, bool write)
 {
@@ -707,8 +715,12 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
     if (op == kOpProbe && found == 0u) result = -19;
     if (op != kOpProbe && op != kOpPanelLevel && acted == 0u) result = -5;
 
-    if (added) {
-        (void)tb710fu_qup1_vote_update(added, 0u);
+    /* Never unvote shared TB710FU_GCC_WRAP1_COMMON: SE4 touch and SE7 pogo
+     * share the same QUP1 wrapper clock bits without a refcount, and clearing
+     * them while SE4/SE7 perform GENI MMIO causes a synchronous AXI bus hang. */
+    const uint32_t unvote = added & ~TB710FU_GCC_WRAP1_COMMON;
+    if (unvote) {
+        (void)tb710fu_qup1_vote_update(unvote, 0u);
     }
     gBlVoteAfter = tb710fu_qup1_vote_update(0u, 0u);
     unmap_bl_region(wrapper);
@@ -730,6 +742,27 @@ int set_panel_level_locked(uint32_t level)
     return 0;
 }
 
+static constexpr uint32_t kNativeLevelOff = 0xFFFFFFFFu;
+static constexpr uint64_t kLockScreenWakeSuppressNs = 12000000000ULL;
+static volatile uint32_t gBlPowerGen = 0u;
+static uint32_t gBlNativeZero = 0u;
+static uint32_t gBlNativeOwnsOff = 0u;
+static uint32_t gBlNativeSuppressedLogged = 0u;
+static uint64_t gBlNativeOffTicks = 0u;
+
+extern "C" void native_legacy_blank_power(bool off) __attribute__((weak));
+
+static bool native_wake_suppress_elapsed(void)
+{
+    const uint64_t offTicks = __atomic_load_n(&gBlNativeOffTicks, __ATOMIC_ACQUIRE);
+    const uint64_t nowTicks = mach_absolute_time();
+    uint64_t elapsedNs = 0;
+    if (offTicks != 0 && nowTicks >= offTicks) {
+        absolutetime_to_nanoseconds(nowTicks - offTicks, &elapsedNs);
+    }
+    return elapsedNs >= kLockScreenWakeSuppressNs;
+}
+
 void apply_native_brightness(thread_call_param_t, thread_call_param_t)
 {
     IOLock *lock = ensure_bl_lock();
@@ -737,10 +770,40 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
     IOLockLock(lock);
     uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
     const uint32_t level = static_cast<uint32_t>(request);
+    if (level == kNativeLevelOff) {
+        IOLockUnlock(lock);
+        if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
+            __atomic_store_n(&gBlNativeOffTicks, mach_absolute_time(), __ATOMIC_RELEASE);
+            __atomic_store_n(&gBlNativeSuppressedLogged, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBlNativeOwnsOff, 1u, __ATOMIC_RELEASE);
+            BL_LOG("native brightness 0 -> backlight OFF\n");
+        }
+        return;
+    }
+    bool wakeAfterLevel = false;
     if (level) {
         if (set_panel_level_locked(level) == 0) {
             record_manual_trim_locked(level);
             __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
+            if (tb710fu_backlight_is_off() &&
+                __atomic_load_n(&gBlNativeOwnsOff, __ATOMIC_ACQUIRE) != 0u) {
+                const uint64_t offTicks = __atomic_load_n(&gBlNativeOffTicks, __ATOMIC_ACQUIRE);
+                const uint64_t nowTicks = mach_absolute_time();
+                uint64_t elapsedNs = 0;
+                if (offTicks != 0 && nowTicks >= offTicks) {
+                    absolutetime_to_nanoseconds(nowTicks - offTicks, &elapsedNs);
+                }
+                if (elapsedNs < kLockScreenWakeSuppressNs) {
+                    /* Keep gBlNativeOwnsOff set so a real wake after the lock-screen
+                     * suppression window still turns the backlight back ON. */
+                    if (!__atomic_exchange_n(&gBlNativeSuppressedLogged, 1u, __ATOMIC_ACQ_REL)) {
+                        BL_LOG("suppressing lock-screen native wake (%llu ms after off) -> backlight stays OFF\n",
+                               (unsigned long long)(elapsedNs / 1000000ULL));
+                    }
+                } else {
+                    wakeAfterLevel = true;
+                }
+            }
         } else {
             // A failed attempt only clears its own target so a repeated
             // request can try again without discarding a newer submission.
@@ -750,9 +813,83 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
         }
     }
     IOLockUnlock(lock);
+    if (wakeAfterLevel && tb710fu_backlight_power(true)) {
+        BL_LOG("native brightness %u -> backlight ON\n", (unsigned)level);
+    }
 }
 
 } /* namespace */
+
+extern "C" void tb710fu_pen_dock_init(void)
+{
+    // Called once, after the shared VDDIO vote and PM registration. Publish
+    // the lock last so neither the poller nor sleep can see a partial map.
+    IOLock *lock = IOLockAlloc();
+    if (!lock) return;
+    if (!gDockIo.setup()) { IOLockFree(lock); return; }
+    __atomic_store_n(&gDockLock, lock, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_pen_dock_poll(uint64_t now_ms)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    gDock.tick(gDockIo, now_ms, tb710fu_pen_get() != 0,
+               !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE) && !tb710fu_backlight_is_off());
+    __atomic_store_n(&gPenSearchPeer, gDock.peerState(now_ms) ? gDock.peer : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenHallSample, gDock.hallSample(now_ms), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenDockState, gDock.activity(), __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+}
+
+extern "C" tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return {-1, -1, 0, "unavailable", "not-ready", "unknown", -1, -1, 0};
+    IOLockLock(lock);
+    const auto result = gDock.snapshot(__atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE), now_ms);
+    IOLockUnlock(lock);
+    return result;
+}
+
+// Called only for public LE advertising / connection addresses. Zero
+// means that there is no reliable comparison for this search.
+extern "C" int tb710fu_pen_dock_compare(const uint8_t *address, uint64_t now_ms)
+{
+    if (!address || !tb710fu_pen_pairing_get()) return 0;
+    const uint64_t hall = __atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE);
+    int age = -1;
+    const int mask = Tb710fuPenDock::hallStatus(hall, now_ms, &age);
+    if (mask < 0) return 0;
+    const uint64_t peer = __atomic_load_n(&gPenSearchPeer, __ATOMIC_ACQUIRE);
+    const uint64_t tip = mask == 0 ? tb710fu_pen_search_tip() : 0;
+    if (hall != __atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE)) return 0;
+    return Tb710fuPenDock::compareSearch(mask, peer, tip, address);
+}
+
+extern "C" uint32_t tb710fu_pen_dock_state(void)
+{
+    return __atomic_load_n(&gPenDockState, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void tb710fu_pen_dock_off(void)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    gDock.tick(gDockIo, 0, false, !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&gPenSearchPeer, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenHallSample, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenDockState, 0u, __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+}
+
+extern "C" void tb710fu_pen_dock_suspend(int sleeping)
+{
+    __atomic_store_n(&gDockSleeping, sleeping != 0, __ATOMIC_RELEASE);
+    if (sleeping) tb710fu_pen_dock_off();
+}
 
 extern "C" void tb710fu_backlight_init(void)
 {
@@ -783,6 +920,8 @@ extern "C" void tb710fu_backlight_init(void)
     }
     IOLockUnlock(lock);
 }
+
+extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
 extern "C" bool tb710fu_backlight_power(bool on)
 {
@@ -816,8 +955,13 @@ extern "C" bool tb710fu_backlight_power(bool on)
      * waking then shows the frame immediately without a lit-black flash. */
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
+        __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
         if (on) {
+            __atomic_store_n(&gBlNativeOwnsOff, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBlNativeSuppressedLogged, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBlNativeZero, 0u, __ATOMIC_RELEASE);
             ++gBlWakes;
             gAutoJumpNext = true;
         }
@@ -840,6 +984,11 @@ extern "C" bool tb710fu_backlight_is_off(void)
     return __atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u;
 }
 
+extern "C" uint32_t tb710fu_backlight_power_gen(void)
+{
+    return __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
+}
+
 extern "C" int tb710fu_backlight_set_level(uint32_t level)
 {
     IOLock *lock = ensure_bl_lock();
@@ -849,11 +998,22 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
         IOLockUnlock(lock);
         return -19;
     }
-    const bool waking = level && tb710fu_backlight_is_off();
+    const bool currentlyOff = tb710fu_backlight_is_off();
+    const bool waking = level && currentlyOff;
+    const bool sleeping = !level && !currentlyOff;
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         ++gBlSets;
+        if (waking || sleeping) {
+            __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
+        }
         __atomic_store_n(&gBlPanelOff, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_legacy_panel_off, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
+        if (waking) {
+            __atomic_store_n(&gBlNativeOwnsOff, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBlNativeSuppressedLogged, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBlNativeZero, 0u, __ATOMIC_RELEASE);
+        }
     }
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
@@ -1013,15 +1173,40 @@ extern "C" bool tb710fu_backlight_start_native(int *percent)
     return ready;
 }
 
+extern "C" bool tb710fu_backlight_native_is_zero(void)
+{
+    return __atomic_load_n(&gBlNativeZero, __ATOMIC_ACQUIRE) != 0u;
+}
+
 extern "C" void tb710fu_backlight_submit_native(uint64_t bits)
 {
     const auto call = __atomic_load_n(&gBlNativeCall, __ATOMIC_ACQUIRE);
     if (!call) return;
-    const uint32_t level = tb710fu_backlight_level_for_swap_nits(bits);
-    if (!level) return;
+    const bool zeroNits = ((bits & 0x7fffffffffffffffULL) == 0ULL);
+    uint32_t level = 0u;
+    bool clearedNativeZero = false;
+    if (zeroNits) {
+        __atomic_store_n(&gBlNativeZero, 1u, __ATOMIC_RELEASE);
+        level = kNativeLevelOff;
+    } else {
+        level = tb710fu_backlight_level_for_swap_nits(bits);
+        if (!level) return;
+        clearedNativeZero = (__atomic_exchange_n(&gBlNativeZero, 0u, __ATOMIC_ACQ_REL) != 0u);
+    }
+    if (clearedNativeZero && tb710fu_backlight_is_off() &&
+        __atomic_load_n(&gBlNativeOwnsOff, __ATOMIC_ACQUIRE) == 0u &&
+        native_legacy_blank_power) {
+        native_legacy_blank_power(false);
+    }
+    const bool pendingNativeWake =
+        !zeroNits && tb710fu_backlight_is_off() &&
+        __atomic_load_n(&gBlNativeOwnsOff, __ATOMIC_ACQUIRE) != 0u &&
+        native_wake_suppress_elapsed();
     uint64_t previous = __atomic_load_n(&gBlNativeRequest, __ATOMIC_RELAXED);
     do {
-        if (static_cast<uint32_t>(previous) == level) return;
+        if (static_cast<uint32_t>(previous) == level &&
+            !(zeroNits && !tb710fu_backlight_is_off()) &&
+            !pendingNativeWake) return;
         const uint32_t sequence = static_cast<uint32_t>(previous >> 32) + 1u;
         const uint64_t next = (uint64_t(sequence) << 32) | level;
         if (__atomic_compare_exchange_n(&gBlNativeRequest, &previous, next, true,

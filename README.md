@@ -58,6 +58,8 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **mac
 
 ## Key Technical Notes
 
+- [USB-C DisplayPort and DP-to-HDMI docks](docs/EXTERNAL_DISPLAY.md): supported paths, link diagnostics, mode selection, and fallback.
+
 - **4 KiB XNU vs. 16 KiB APFS `decmpfs`**: Never inject single-page `text-fixup` patches into compressed dyld shared cache pages on 4 KiB XNU (triggers `apfs_pagein` `error 94` `EAUTH`).
 - **USB 3.0 OTG & CDC**: `Tb710fuOtg` defaults to `kern.tb710fu_otg_usb3=8` (5 Gbps); pass `tb710fu-otg-usb3=0` for USB 2.0 fallback.
 - **WCN7850 Coexistence**: `Tb710fuBluetoothPower.c` must not pull `WLAN_EN` (GPIO 16) low while Wi-Fi PCIe is active.

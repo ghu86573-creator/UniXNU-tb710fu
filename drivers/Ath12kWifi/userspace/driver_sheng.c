@@ -5,8 +5,19 @@
 #include "common/ieee802_11_defs.h"
 #include "common/wpa_common.h"
 #include "driver.h"
+#include "wpa_supplicant_i.h"
 #include "nw_control_client.h"
 #include "nw_supplicant_frontend.h"
+#ifdef NW_TB710FU_REGION_STORE
+#include "nw_supplicant_region.h"
+#endif
+
+struct sheng_survey {
+  unsigned mhz;
+  u8 peer[ETH_ALEN];
+  int sent;
+  const union wpa_event_data *completion;
+};
 
 struct sheng_driver {
   void *context;
@@ -18,7 +29,55 @@ struct sheng_driver {
   unsigned references;
   unsigned join_frequency;
   int closing, failed, drain_scheduled, initial_autoselect;
+  int wait_for_scan, retry_autoselect, menu_scan;
+  int policy_due;
+  unsigned policy_retries;
+  struct sheng_survey survey;
+  const struct sheng_survey *completing;
 };
+
+/* An Apple80211 channel subset that omitted the connected AP cannot
+ * establish that it disappeared. Keep the exception local to this result. */
+static int sheng_other_channels(const int *freqs, unsigned mhz)
+{
+  if (!mhz || !freqs || !*freqs) return 0;
+  for (; *freqs; freqs++)
+    if (*freqs <= 0 || (unsigned)*freqs == mhz) return 0;
+  return 1;
+}
+static int sheng_same_link(const struct sheng_driver *driver, const struct sheng_survey *survey)
+{
+  const struct wpa_supplicant *w = driver->context;
+  return survey->mhz && w->assoc_freq == survey->mhz &&
+         w->wpa_state == WPA_COMPLETED && !w->reassociate && !w->disconnected &&
+         !os_memcmp(w->bssid, survey->peer, ETH_ALEN);
+}
+static void sheng_survey_request(struct sheng_driver *driver)
+{
+  const struct wpa_supplicant *w = driver->context;
+  os_memset(&driver->survey, 0, sizeof(driver->survey));
+  if (w->scan_req != MANUAL_SCAN_REQ || w->wpa_state != WPA_COMPLETED ||
+      w->disconnected || w->reassociate || is_zero_ether_addr(w->bssid) ||
+      !sheng_other_channels(w->manual_scan_freqs, w->assoc_freq)) return;
+  driver->survey.mhz = w->assoc_freq;
+  os_memcpy(driver->survey.peer, w->bssid, ETH_ALEN);
+}
+static void sheng_survey_sent(struct sheng_driver *driver, const int *freqs)
+{
+  const struct wpa_supplicant *w = driver->context;
+  if (!sheng_same_link(driver, &driver->survey) || w->last_scan_req != MANUAL_SCAN_REQ ||
+      !sheng_other_channels(freqs, driver->survey.mhz))
+    driver->survey.mhz = 0;
+  driver->survey.sent = driver->survey.mhz != 0;
+}
+int nw_sheng_survey_only(void *priv, const union wpa_event_data *data)
+{
+  const struct sheng_driver *driver = priv;
+  const struct wpa_supplicant *w = driver->context;
+  return data && driver->completing && data == driver->completing->completion &&
+         !data->scan_info.aborted && w->last_scan_req == MANUAL_SCAN_REQ &&
+         w->own_scan_running && sheng_same_link(driver, driver->completing);
+}
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
 void nw_sheng_wireless_event(void *context, const struct nw_control_view *view);
@@ -37,9 +96,40 @@ static void sheng_schedule(struct sheng_driver *driver)
   else
     eloop_terminate();
 }
-static int sheng_rpc(struct sheng_driver *driver,
-                     struct nw_control_builder *request,
-                     struct nw_control_view *reply)
+
+/* A store can be unavailable while the session wakes. A scan is not
+ * guaranteed, especially for a hidden network. Queue the lookup behind
+ * pending user requests and never schedule a radio scan just to retry. */
+static void sheng_policy_timeout(void *context, void *unused)
+{
+  struct sheng_driver *driver = context;
+  (void)unused;
+  if (!driver->wait_for_scan || driver->closing || driver->failed) return;
+  /* A desktop scan may span the retry deadline. Its completion will
+   * drain the pending lookup, even when the scan itself was aborted. */
+  const struct wpa_supplicant *w = driver->context;
+  if (w->scanning && w->wpa_state == WPA_SCANNING) {
+    driver->policy_due = 1;
+    return;
+  }
+  driver->wait_for_scan = 0;
+  driver->retry_autoselect = 1;
+  sheng_schedule(driver);
+}
+
+static void sheng_policy_wait(struct sheng_driver *driver, int pending)
+{
+  eloop_cancel_timeout(sheng_policy_timeout, driver, NULL);
+  driver->policy_due = 0;
+  driver->wait_for_scan = 0;
+  if (!pending || driver->closing || driver->failed || driver->policy_retries >= 4) return;
+  driver->wait_for_scan = 1;
+  eloop_register_timeout(1u << driver->policy_retries++, 0, sheng_policy_timeout, driver, NULL);
+}
+
+static int sheng_exchange(struct sheng_driver *driver,
+                          struct nw_control_builder *request,
+                          struct nw_control_view *reply)
 {
   int result = nw_control_client_exchange(driver->client, request, reply, 3000);
   if (nw_control_client_failed(driver->client)) {
@@ -52,7 +142,13 @@ static int sheng_rpc(struct sheng_driver *driver,
   } else if (nw_control_client_has_events(driver->client)) {
     sheng_schedule(driver);
   }
-  return result == NW_CONTROL_OK ? 0 : -1;
+  return result;
+}
+static int sheng_rpc(struct sheng_driver *driver,
+                     struct nw_control_builder *request,
+                     struct nw_control_view *reply)
+{
+  return sheng_exchange(driver, request, reply) == NW_CONTROL_OK ? 0 : -1;
 }
 static int sheng_begin(struct sheng_driver *driver, struct nw_control_builder *b,
                         void *bytes, size_t capacity, unsigned operation)
@@ -105,9 +201,15 @@ static int sheng_get_capa(void *priv, struct wpa_driver_capa *capability)
   *capability = ((struct sheng_driver *)priv)->capability;
   return 0;
 }
+void nw_sheng_report_request_failure(void *priv, unsigned operation, int status);
 static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
 {
   struct sheng_driver *driver = priv;
+  struct sheng_survey request = driver->survey;
+  const struct wpa_supplicant *w = driver->context;
+  const int menu = driver->menu_scan && w->last_scan_req == MANUAL_SCAN_REQ;
+  driver->menu_scan = 0;
+  os_memset(&driver->survey, 0, sizeof(driver->survey));
   u8 bytes[8192], ssids[WPAS_MAX_SCAN_SSIDS * 33], frequencies[256 * 4];
   struct nw_control_builder b; struct nw_control_view reply;
   size_t count = 0;
@@ -137,7 +239,21 @@ static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
       nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
     return sheng_invalid(&b);
-  return sheng_rpc(driver, &b, &reply);
+  int status = sheng_exchange(driver, &b, &reply);
+  if (status != NW_CONTROL_OK) {
+    /* SCAN was queued by ctrl_iface, but the radio rejected it later.
+     * No completion will arrive for this menu request. Never claim an
+     * automatic scan or acknowledge a different connection generation. */
+    if (menu && status > 0 && status != NW_CONTROL_STALE &&
+        reply.header.generation == driver->generation)
+      nw_sheng_report_request_failure(driver, NW_CONTROL_SCAN_REQUEST, status);
+    return -1;
+  }
+  if (!request.sent && request.mhz) {
+    driver->survey = request;
+    sheng_survey_sent(driver, parameters->freqs);
+  }
+  return 0;
 }
 static struct wpa_scan_results *sheng_scan_results(void *priv)
 {
@@ -366,9 +482,28 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
                  operation == NW_CONTROL_POWER_REQUEST || operation == NW_CONTROL_SCAN_REQUEST;
   if (frontend) {
     if (view->header.generation < driver->generation) return;
+    const int changed = view->header.generation != driver->generation;
+    if (changed || operation != NW_CONTROL_SCAN_REQUEST) {
+      driver->survey.mhz = 0;
+      driver->menu_scan = 0;
+    }
     driver->generation = view->header.generation;
     nw_control_client_generation(driver->client, driver->generation);
+    /* Reopening the interface invalidates its scan completion. Release
+     * only a scan the supplicant actually submitted. An aborted result
+     * runs upstream cleanup without selecting from the incomplete list. */
+    const struct wpa_supplicant *w = driver->context;
+    if (changed && w->scan_work) {
+      union wpa_event_data aborted;
+      os_memset(&aborted, 0, sizeof(aborted));
+      aborted.scan_info.aborted = 1;
+      wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &aborted);
+      if (driver->closing || driver->failed) return;
+    }
     if (operation != NW_CONTROL_SCAN_REQUEST) {
+      sheng_policy_wait(driver, 0);
+      driver->retry_autoselect = 0;
+      driver->policy_retries = 0;
       driver->join_frequency = 0;
       driver->initial_autoselect = 0;
     }
@@ -376,10 +511,18 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
       if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
     }
-    nw_supplicant_request(driver->context, view);
+    int result = nw_supplicant_request(driver->context, view);
+    if (operation == NW_CONTROL_POWER_REQUEST && result == NW_POLICY_PENDING)
+      sheng_policy_wait(driver, 1);
+    if (!result && operation == NW_CONTROL_SCAN_REQUEST) {
+      driver->menu_scan = w->scan_req == MANUAL_SCAN_REQ;
+      sheng_survey_request(driver);
+    }
     return;
   }
   if (view->header.generation != driver->generation) return;
+  if (operation == NW_CONTROL_ASSOC_RESULT || operation == NW_CONTROL_DISCONNECTED)
+    driver->survey.mhz = 0;
   union wpa_event_data event;
   os_memset(&event, 0, sizeof(event));
   size_t length = 0;
@@ -387,12 +530,30 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
   const u8 *bssid = sheng_span(view, NW_CONTROL_ATTR_BSSID, ETH_ALEN);
   switch (operation) {
   case NW_CONTROL_WIRELESS_EVENT:
-    nw_sheng_wireless_event(driver->context, view); break;
+    nw_sheng_wireless_event(driver->context, view);
+    if (!driver->closing && !sheng_same_link(driver, &driver->survey)) driver->survey.mhz = 0;
+    break;
   case NW_CONTROL_SCAN_STARTED:
     wpa_supplicant_event(driver->context, EVENT_SCAN_STARTED, NULL); break;
-  case NW_CONTROL_SCAN_DONE:
+  case NW_CONTROL_SCAN_DONE: {
     event.scan_info.aborted = view->header.status != NW_CONTROL_OK;
-    wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event); break;
+    struct sheng_survey finished = driver->survey;
+    if (finished.sent) {
+      os_memset(&driver->survey, 0, sizeof(driver->survey));
+      finished.completion = &event;
+      driver->completing = &finished;
+    }
+    wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event);
+    driver->completing = NULL;
+    /* Only the first retry can be brought forward. Repeated short
+     * desktop scans must not consume the whole store retry budget. */
+    if (driver->wait_for_scan && (driver->policy_due || driver->policy_retries == 1)) {
+      eloop_cancel_timeout(sheng_policy_timeout, driver, NULL);
+      driver->wait_for_scan = 0;
+      driver->retry_autoselect = 1;
+    }
+    break;
+  }
   case NW_CONTROL_AUTH_FRAME:
     if (!frame || length < 30) break;
     os_memcpy(event.auth.peer, frame + 10, ETH_ALEN);
@@ -468,9 +629,9 @@ static void sheng_drain(void *context, void *unused)
     if (!result) {
       /* Start only after wpa_supplicant has initialized the interface and
        * queued power or connection events have had first chance to act. */
-      if (driver->initial_autoselect) {
-        driver->initial_autoselect = 0;
-        nw_supplicant_autoselect(driver->context);
+      if (driver->initial_autoselect || driver->retry_autoselect) {
+        driver->initial_autoselect = driver->retry_autoselect = 0;
+        sheng_policy_wait(driver, nw_supplicant_autoselect(driver->context) == NW_POLICY_PENDING);
       }
       break;
     }
@@ -478,7 +639,7 @@ static void sheng_drain(void *context, void *unused)
     nw_control_packet_free(packet);
   }
   if (!driver->closing && !driver->failed &&
-      (driver->initial_autoselect || nw_control_client_has_events(driver->client))) sheng_schedule(driver);
+      (driver->initial_autoselect || driver->retry_autoselect || nw_control_client_has_events(driver->client))) sheng_schedule(driver);
   sheng_release(driver);
 }
 static void sheng_read(int fd, void *context, void *unused)
@@ -492,6 +653,7 @@ static void sheng_deinit(void *priv)
 {
   struct sheng_driver *driver = priv;
   driver->closing = 1;
+  sheng_policy_wait(driver, 0);
   eloop_unregister_read_sock(nw_control_client_fd(driver->client));
   eloop_cancel_timeout(sheng_drain, driver, NULL);
   sheng_release(driver);
@@ -547,6 +709,11 @@ static void *sheng_init(void *context, const char *ifname)
     wpa_printf(MSG_WARNING, "sheng-wifi: init operstate=%u initial_autoselect=%d",
                operstate, driver->initial_autoselect);
   }
+#ifdef NW_TB710FU_REGION_STORE
+  /* Driver keeps this across radio transitions. Restore before the first
+   * preferred-network scan, including when the interface is initially off. */
+  nw_region_restore();
+#endif
   if (driver->initial_autoselect) sheng_schedule(driver);
   return driver;
 fail:

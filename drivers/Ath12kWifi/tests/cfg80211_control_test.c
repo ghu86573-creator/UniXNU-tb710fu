@@ -12,7 +12,7 @@ static unsigned reply_sequence;
 static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_length;
 static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static struct cfg80211_internal_bss bss[2];
-static unsigned bss_refs;
+static unsigned bss_refs, bss_expirations;
 static unsigned registrations, unregistrations, management_frames;
 static struct cfg80211_registered_device *rdev;
 static struct wireless_dev wdev;
@@ -29,6 +29,11 @@ static const struct lx_platform platform = { .now_ms = now, .sleep_ms = sleep_ms
   .log = log_line, .halt = halt, .alloc = allocate, .free = release,
   .dma_alloc = dma_allocate, .dma_free = dma_release };
 static void locked(void) { assert(lx_rtnl_is_locked() && mutex_is_locked(&rdev->wiphy.mtx)); }
+/* This mapping fixture has a static BSS list. The runtime test exercises Linux expiry. */
+void cfg80211_bss_expire(struct cfg80211_registered_device *device) {
+  locked(); assert(device == rdev && spin_is_locked(&device->bss_lock));
+  bss_expirations++;
+}
 static int open_dev(struct net_device *dev) { (void)dev; assert(!mutex_is_locked(&rdev->wiphy.mtx)); opens++; return 0; }
 static int stop_dev(struct net_device *dev) { (void)dev; assert(!mutex_is_locked(&rdev->wiphy.mtx)); stops++; wdev.connected = false; return 0; }
 static const struct net_device_ops net_ops = { .ndo_open = open_dev, .ndo_stop = stop_dev };
@@ -91,7 +96,7 @@ void cfg80211_put_bss(struct wiphy *wiphy, struct cfg80211_bss *value) {
 }
 static struct nw_scan_sync sync_state;
 static unsigned submissions[2], scan_calls, resets;
-static bool fail_next_second;
+static bool fail_next_second, fail_scan_once;
 static int mock_submit(void *context, unsigned radio) {
   assert(context == &rdev->wiphy && radio < 2);
   submissions[radio]++;
@@ -105,7 +110,10 @@ static int mock_sync(struct wiphy *wiphy) {
 static void mock_reset(void) { resets++; nw_scan_reset(&sync_state); }
 int cfg80211_scan(struct cfg80211_registered_device *device) {
   locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels);
+  /* Match rdev_scan in the locked Linux wireless core. */
+  if (!rdev->scan_req->req.n_ssids && rdev->scan_req->req.ssids) return -EINVAL;
   scan_calls++;
+  if (fail_scan_once) { fail_scan_once = false; return -EIO; }
   return 0;
 }
 static int add_key(struct wiphy *wiphy, struct net_device *dev, int link, u8 index, bool pairwise,
@@ -118,7 +126,7 @@ static int change_station(struct wiphy *wiphy, struct net_device *dev, const u8 
   assert(parameters->listen_interval == -1 && parameters->support_p2p_ps == -1 && parameters->sta_flags_set == BIT(NL80211_STA_FLAG_AUTHORIZED));
   ports++; return 0;
 }
-static int tx_port(struct wiphy *wiphy, struct net_device *dev, const void *frame, size_t length,
+static int tx_port(struct wiphy *wiphy, struct net_device *dev, const u8 *frame, size_t length,
   const u8 *destination, __be16 protocol, bool no_encrypt, int link, u64 *cookie) {
   (void)wiphy; (void)dev; locked(); assert(length == 4 && frame && ether_addr_equal(destination, ap));
   assert(protocol == cpu_to_be16(ETH_P_PAE) && no_encrypt && link == -1); *cookie = 0x123456789abULL; eapols++; return 0;
@@ -168,6 +176,7 @@ static void finish_scan(struct net_device *dev, unsigned first, unsigned second,
   assert(req->n_channels == (second ? 2 : 1) && req->channels[0]->center_freq == first);
   if (second) assert(req->channels[1]->center_freq == second);
   assert(req->n_ssids == (passive ? 0 : 1));
+  assert((req->ssids == NULL) == passive);
   if (!passive) assert(req->ssids[0].ssid_len == 3);
   struct sk_buff *done = nl80211_build_scan_msg(rdev, &wdev, false);
   assert(done); nl80211_send_scan_msg(rdev, done);
@@ -250,9 +259,11 @@ int main(void) {
   atomic_set(&bss[0].hold, 0);
   channel.flags = 0;
   bss[0].ts = bss[1].ts = jiffies;
+  unsigned before_paging = bss_expirations;
   assert(list_bss(0) == NW_CONTROL_OK);
   ((struct cfg80211_bss_ies *)bss[1].pub.ies)->data[2] = 'z';
   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK);
+  assert(bss_expirations == before_paging + 1); /* Once per snapshot, not once per page. */
   struct nw_control_view view; size_t length; assert(!nw_control_decode(last_reply, reply_length, &view));
   const u8 *ies = nw_control_get(&view, NW_CONTROL_ATTR_IE, &length); assert(ies && length == 5 && ies[2] == 'a');
   assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 0, false);
@@ -278,6 +289,11 @@ int main(void) {
   assert(submissions[0] == 1 && submissions[1] == 1);
   assert(run_scan(5785) == NW_CONTROL_OK); finish_scan(dev, 5785, 0, true);
   assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  /* A request with no SSID entries is passive even on an active channel. */
+  begin(NW_CONTROL_SCAN);
+  assert(!nw_control_put(&request, NW_CONTROL_ATTR_SCAN_SSIDS, NULL, 0));
+  assert(!nw_control_put_u32(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, 5180));
+  assert(exchange() == NW_CONTROL_OK); finish_scan(dev, 5180, 0, true);
   assert(submissions[0] == 1 && submissions[1] == 2);
   assert(!six.flags && expanded[1].flags == IEEE80211_CHAN_NO_IR && expanded[2].flags == IEEE80211_CHAN_DISABLED);
   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
@@ -309,6 +325,31 @@ int main(void) {
       assert(!nw_cfg80211_set_power(1));
     }
   }
+  /* The first accepted full scan may promote a legal active channel exactly
+   * once. A rejected submission, or a caller's explicit list, is not it. */
+  nw_wifi_prefer_resume_channel(5785);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  assert(!resume_mhz && expanded[1].flags == IEEE80211_CHAN_NO_IR);
+  expanded[1].flags = 0;
+  nw_wifi_prefer_resume_channel(5785);
+  assert(run_scan(5180) == NW_CONTROL_OK); finish_scan(dev, 5180, 0, false);
+  fail_scan_once = true;
+  assert(run_scan(0) == NW_CONTROL_DRIVER_FAILED && !rdev->scan_req && resume_mhz == 5785);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5785, 5180, false);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  const u32 ignored[] = { 0, 2412, 5805, 5825, 5845, 5955 };
+  for (unsigned i = 0; i < ARRAY_SIZE(ignored); ++i) {
+    nw_wifi_prefer_resume_channel(ignored[i]);
+    assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+    assert(!resume_mhz);
+  }
+  nw_wifi_prefer_resume_channel(5785);
+  resume_started = jiffies - msecs_to_jiffies(12000);
+  assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 5785, false);
+  assert(!resume_mhz);
+  expanded[1].flags = IEEE80211_CHAN_NO_IR;
+  nw_wifi_prefer_resume_channel(5180);
+  puts("PASS one-shot 5 GHz wake scan, restricted channels, expiry and failed submission");
   const u32 suites[] = { WLAN_AKM_SUITE_SAE, WLAN_AKM_SUITE_OWE, WLAN_AKM_SUITE_FT_PSK, WLAN_AKM_SUITE_FT_OVER_SAE };
   const u32 types[] = { NL80211_AUTHTYPE_SAE, NL80211_AUTHTYPE_OPEN_SYSTEM, NL80211_AUTHTYPE_FT, NL80211_AUTHTYPE_FT };
   for (unsigned i = 0; i < ARRAY_SIZE(suites); i++) {
@@ -319,7 +360,7 @@ int main(void) {
     nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, expected_auth);
     if (expected_auth) nw_control_put(&request, expected_auth == NL80211_AUTHTYPE_FT ?
         NW_CONTROL_ATTR_IE : NW_CONTROL_ATTR_AUTH_DATA, test_payload, sizeof(test_payload));
-    assert(exchange() == NW_CONTROL_OK && auths == 4 + i && !bss_refs);
+    assert(exchange() == NW_CONTROL_OK && auths == 4 + i && !bss_refs && !resume_mhz);
     begin(NW_CONTROL_ASSOCIATE); bss_attributes();
     nw_control_put_u32(&request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, WLAN_CIPHER_SUITE_CCMP);
     nw_control_put_u32(&request, NW_CONTROL_ATTR_GROUP_CIPHER, WLAN_CIPHER_SUITE_CCMP);

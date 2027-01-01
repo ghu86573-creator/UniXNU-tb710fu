@@ -2,13 +2,24 @@ import unittest
 from pathlib import Path
 import tomllib
 
-from tb710fu_bootargs import BOARD_TOML, BOOT_ARGS_LIMIT, load_boot_args
+from tb710fu_bootargs import BOARD_TOML, BOOT_ARGS_LIMIT, check_bootarg_registry, load_boot_args
 
 
 class DesktopArgsTests(unittest.TestCase):
     def test_default_board_is_unchanged(self):
         args = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))["payload"]["kernel_args"]
         self.assertEqual(load_boot_args(), " ".join(args))
+
+    def test_persistent_data_agrees_with_chosen(self):
+        board = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))
+        args = load_boot_args().split()
+        self.assertIn("data-persist=2", args)
+        self.assertFalse(any(arg.split("=", 1)[0] == "data-reset" for arg in args))
+        self.assertIs(board["payload"]["adt"].get("packed_data_ramdisk"), True)
+        self.assertIs(board["payload"]["adt"].get("persistent_data"), True)
+        for fields in board.get("adt", {}).get("chosen", {}).values():
+            if isinstance(fields, dict):
+                self.assertNotIn("ephemeral-storage", fields)
 
     def test_als_keeps_both_timeout_settings(self):
         args = load_boot_args(extra=["tb710fu-als=1"]).split()
@@ -40,8 +51,16 @@ class DesktopArgsTests(unittest.TestCase):
             load_boot_args(extra=["x=" + "a" * (remaining - 2) + "é"])
 
     def test_no_silent_loss_of_nondefault_gamma(self):
+        base = load_boot_args(extra=["tb710fu-als=1", "fb-gamma=1"], experimental=["fb-gamma"])
+        pad_len = max(1, BOOT_ARGS_LIMIT - len(base.encode()) - len(" pad=") + 2)
         with self.assertRaisesRegex(ValueError, "budget"):
-            load_boot_args(extra=["tb710fu-als=1", "fb-gamma=1"], experimental=["fb-gamma"])
+            load_boot_args(
+                extra=["tb710fu-als=1", "fb-gamma=1", "pad=" + "x" * pad_len],
+                experimental=["fb-gamma"],
+            )
+
+    def test_bootarg_registry_is_synced(self):
+        self.assertEqual(check_bootarg_registry(), [])
 
 
 if __name__ == "__main__":
