@@ -34,6 +34,7 @@
 #endif
 
 void tb710fu_cdc_start(void);
+int tb710fu_cdc_repeater_boot_tune(uint8_t *t51, uint8_t *t54, uint8_t *t57);
 extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
 extern void tb710fu_dump_procs(void)
     __attribute__((weak_import));
@@ -491,6 +492,18 @@ static int cdc_spmi_read(vm_offset_t observers, unsigned apid,
     return 1;
 }
 
+static uint8_t gRepeaterBootTune[3];
+static uint32_t gRepeaterBootTuneValid;
+
+int tb710fu_cdc_repeater_boot_tune(uint8_t *t51, uint8_t *t54, uint8_t *t57)
+{
+    if (!__atomic_load_n(&gRepeaterBootTuneValid, __ATOMIC_ACQUIRE)) return 0;
+    if (t51) *t51 = gRepeaterBootTune[0];
+    if (t54) *t54 = gRepeaterBootTune[1];
+    if (t57) *t57 = gRepeaterBootTune[2];
+    return 1;
+}
+
 static int cdc_pm8550b_repeater_start(void)
 {
     cdc_step("spmi-map", "spmi-map");
@@ -539,6 +552,21 @@ static int cdc_pm8550b_repeater_start(void)
     if (!observers || !channels) {
         cdc_refuse("spmi-data-map");
         return 0;
+    }
+
+    if (!__atomic_load_n(&gRepeaterBootTuneValid, __ATOMIC_ACQUIRE)) {
+        uint8_t b51 = 0, b54 = 0, b57 = 0;
+        if (cdc_spmi_read(observers, (unsigned)apid,
+                          TB710FU_CDC_REPEATER_TUNE_CURRENT, &b51) &&
+            cdc_spmi_read(observers, (unsigned)apid,
+                          TB710FU_CDC_REPEATER_TUNE_SQUELCH, &b54) &&
+            cdc_spmi_read(observers, (unsigned)apid,
+                          TB710FU_CDC_REPEATER_TUNE_PREEMPHASIS, &b57)) {
+            gRepeaterBootTune[0] = b51;
+            gRepeaterBootTune[1] = b54;
+            gRepeaterBootTune[2] = b57;
+            __atomic_store_n(&gRepeaterBootTuneValid, 1u, __ATOMIC_RELEASE);
+        }
     }
 
     cdc_mark("rptr-enable");
