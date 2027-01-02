@@ -71,9 +71,6 @@ constexpr uint32_t kCbTcr2 = 0x010u;
 constexpr uint32_t kCbMair0 = 0x038u;
 constexpr uint32_t kCbMair1 = 0x03cu;
 constexpr uint32_t kCbFsr = 0x058u;
-constexpr uint32_t kCbFarLo = 0x060u;
-constexpr uint32_t kCbFarHi = 0x064u;
-constexpr uint32_t kCbFsynr0 = 0x068u;
 constexpr uint32_t kCbTlbiAsid = 0x610u;
 constexpr uint32_t kCbTlbSync = 0x7f0u;
 constexpr uint32_t kCbTlbStatus = 0x7f4u;
@@ -263,13 +260,8 @@ bool repeaterSetHostMode(bool host)
 }
 
 // ---------------------------------------------------------------------------
-// SMMU SID 0x40 (slot 0 -> UEFI/QHEE-assigned bank 62) non-coherent DMA handling
-// On SM8650 XNU, aggre_noc (USB3 SID 0x40 & Wi-Fi PCIe) is NOT CPU L1/L2 cache-coherent:
-//   - AppleUSBHostController::init natively allocates kIOMapInhibitCache (Normal-NC, 0x703/0x700)
-//   - Factory DWC3 GSBUSCFG0 = 0x0000000e (Non-Cacheable, bypassing LLCC straight to DRAM)
-//   - Default mode 0 keeps UEFI bank 62 (SCTLR=0, CBAR=0x10000, CBA2R=1) untouched like CdcXnu & NativeUfs.
-//   - Optional mode 1 programs bank 62 in-place with Tb710fuWifi's Non-Cacheable Stage-1 (MAIR0=0x44, SCTLR=0x61).
-// Never touch upper QHEE-protected banks (63..70) or S2CR[0] or global GR0 TLBI registers.
+// SMMU SID 0x40 coherent WB-ISH Stage-1 identity map for AppleUSBXHCI DMA
+// (Exact v9 proven bank 62 configuration: Direct Type-C 5 Gbps U-disk & Hub DMA working)
 // ---------------------------------------------------------------------------
 IOBufferMemoryDescriptor *gSmmuTable = nullptr;
 bool gSmmuCoherentActive = false;
@@ -284,24 +276,9 @@ constexpr unsigned kContextCount = sizeof(kContextRegs) / sizeof(kContextRegs[0]
 uint32_t gSavedContext[kContextCount] = {};
 uint32_t gSmmuSlot = 0xffffffffu;
 uint32_t gSmmuBank = 0xffffffffu;
-static int gSmmuModeRequested = 0;
-static struct sysctl_oid gSmmuModeOid;
 
 bool ensureSmmuCoherent(bool enable)
 {
-    if (enable && __atomic_load_n(&gSmmuModeRequested, __ATOMIC_ACQUIRE) == 0) {
-        uint32_t cSlot = 0xffffffffu, cBank = 0xffffffffu;
-        if (tb710fu_cdc_smmu_info) (void)tb710fu_cdc_smmu_info(&cSlot, &cBank);
-        gSmmuSlot = cSlot;
-        gSmmuBank = cBank;
-        printf("TB710FU OTG: SMMU keeping UEFI bypass slot=%u bank=%u (Non-Cacheable DRAM coherent with 0x703/gsbus=0xe)\n",
-               gSmmuSlot, gSmmuBank);
-        return true;
-    }
-    if (!enable && !gSmmuRestorePending) {
-        return true;
-    }
-
     MmioRegion smmu = {};
     if (!mapMmio(smmu, kSmmuBase, kSmmuBytes)) return false;
 
@@ -316,7 +293,8 @@ bool ensureSmmuCoherent(bool enable)
         return false;
     }
 
-    if (gSmmuBank == 0xffffffffu || gSmmuBank >= banks) {
+    // Locate the slot & bank CDC already claimed for SID 0x40, or find a free one.
+    if (gSmmuBank == 0xffffffffu) {
         uint32_t cSlot = 0xffffffffu, cBank = 0xffffffffu;
         if (tb710fu_cdc_smmu_info && tb710fu_cdc_smmu_info(&cSlot, &cBank) && cBank < banks) {
             gSmmuSlot = cSlot;
@@ -357,13 +335,9 @@ bool ensureSmmuCoherent(bool enable)
             }
             uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
             bzero(table, 4096);
-            // 0..2 GiB: AttrIdx=1 (Device-nGnRnE), AF=1, AP=1 RW, Block=1.
-            for (uint64_t i = 0; i < 2; ++i) {
-                table[i] = (i << 30) | (1ULL << 10) | (1ULL << 6) | (1ULL << 2) | 1ULL;
-            }
-            // 2..64 GiB: AttrIdx=0 (Normal Non-Cacheable 0x44, matching Tb710fuWifi), AF=1, AP=1 RW, Block=1.
+            // 1 GiB blocks for 2..64 GiB: AF=1 (bit 10), SH=3 ISH (bits 9:8), AP=1 RW (bit 6), AttrIdx=0 (WB-RA-WA), Block=1.
             for (uint64_t i = 2; i < 64; ++i) {
-                table[i] = (i << 30) | (1ULL << 10) | (1ULL << 6) | 1ULL;
+                table[i] = (i << 30) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
             }
             for (uintptr_t at = reinterpret_cast<uintptr_t>(table);
                  at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64) {
@@ -384,15 +358,15 @@ bool ensureSmmuCoherent(bool enable)
                 gSavedContext[index] = cb[kContextRegs[index] / 4];
             gSmmuRestorePending = true;
         }
-        smmu.va[(0x1800 + 4 * gSmmuBank) / 4] = 1u;               // CBA2R: VA64
-        smmu.va[(0x1000 + 4 * gSmmuBank) / 4] = (1u << 16);       // CBAR: 0x00010000 (proven on bank 62 & Tb710fuWifi)
-        cb[kCbTcr2 / 4] = 2u | (7u << 15);                        // 40-bit PA, ASID/sign-extend matching Tb710fuWifi
-        cb[kCbTcr / 4] = 28u | (1u << 23);                        // T0SZ=28 (64G), Non-Cacheable walk, 4K, EPD1
+        smmu.va[(0x1800 + 4 * gSmmuBank) / 4] = 1u;                             // CBA2R: VA64
+        smmu.va[(0x1000 + 4 * gSmmuBank) / 4] = (1u << 16) | (0xfu << 12) | (2u << 8); // CBAR: S1 + S2 bypass, ISH
+        cb[kCbTcr2 / 4] = 2u | (7u << 15);                                      // 40-bit PA, sign-extend
+        cb[kCbTcr / 4] = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);// T0SZ=28 (64G), WB-ISH walk, 4K, EPD1
         cb[kCbTtbr0 / 4] = static_cast<uint32_t>(tablePa);
         cb[kCbTtbr0 / 4 + 1] = static_cast<uint32_t>(tablePa >> 32);
         cb[kCbTtbr1 / 4] = 0;
         cb[kCbTtbr1 / 4 + 1] = 0;
-        cb[kCbMair0 / 4] = 0x0044u;                               // Attr0: Normal Non-Cacheable (0x44), Attr1: Device (0x00)
+        cb[kCbMair0 / 4] = 0xffu;                                               // Attr0: Normal WB-RA-WA
         cb[kCbMair1 / 4] = 0;
         barrier();
         cb[kCbTlbiAsid / 4] = 0;
@@ -400,19 +374,14 @@ bool ensureSmmuCoherent(bool enable)
         barrier();
         for (unsigned i = 0; i < 1000 && (cb[kCbTlbStatus / 4] & 1u); ++i) IODelay(10);
         cb[kCbFsr / 4] = cb[kCbFsr / 4];
-        cb[kCbSctlr / 4] = 0x61u;                                 // M | CFRE | CFIE (exact Tb710fuWifi SCTLR)
+        cb[kCbSctlr / 4] = 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 8) | (1u << 12); // M, TRE, AFE, CFRE, HUPCF, ASIDPNE
         barrier();
         gSmmuCoherentActive = (cb[kCbSctlr / 4] & 1u) != 0;
-        printf("TB710FU OTG: SMMU slot=%u bank=%u s1-nc=%u sctlr=%08x\n",
+        printf("TB710FU OTG: SMMU slot=%u bank=%u coherent=%u sctlr=%08x\n",
                gSmmuSlot, gSmmuBank, gSmmuCoherentActive ? 1u : 0u, cb[kCbSctlr / 4]);
     } else if (gSmmuRestorePending) {
-        const uint32_t fsr = cb[kCbFsr / 4];
-        const uint32_t farLo = cb[kCbFarLo / 4];
-        const uint32_t farHi = cb[kCbFarHi / 4];
-        const uint32_t fsynr0 = cb[kCbFsynr0 / 4];
-        printf("TB710FU OTG: host SMMU exit bank=%u fsr=%08x far=%08x_%08x fsynr0=%08x\n",
-               gSmmuBank, fsr, farHi, farLo, fsynr0);
-        if (fsr) cb[kCbFsr / 4] = fsr;
+        printf("TB710FU OTG: host SMMU exit bank=%u fsr=%08x\n",
+               gSmmuBank, cb[kCbFsr / 4]);
         cb[kCbSctlr / 4] = gSmmuSavedSctlr;
         barrier();
         cb[kCbTlbiAsid / 4] = 0;
@@ -479,16 +448,6 @@ static int u2CfgControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     return 0;
 }
 
-static int smmuModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-    int value = __atomic_load_n(&gSmmuModeRequested, __ATOMIC_ACQUIRE);
-    const int error = sysctl_handle_int(oid, &value, 0, req);
-    if (error || !req->newptr) return error;
-    if (value < 0 || value > 1) return EINVAL;
-    __atomic_store_n(&gSmmuModeRequested, value, __ATOMIC_RELEASE);
-    return 0;
-}
-
 static int usb3Control(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
     int value = __atomic_load_n(&gUsb3Requested, __ATOMIC_ACQUIRE);
@@ -509,10 +468,6 @@ static void registerUsb3Control()
     if (PE_parse_boot_argn("tb710fu-otg-u2cfg", &u2Arg, sizeof(u2Arg)) && u2Arg <= 2u) {
         __atomic_store_n(&gU2CfgRequested, static_cast<int>(u2Arg), __ATOMIC_RELEASE);
     }
-    uint32_t smmuArg = 0;
-    if (PE_parse_boot_argn("tb710fu-otg-smmu", &smmuArg, sizeof(smmuArg)) && smmuArg <= 1u) {
-        __atomic_store_n(&gSmmuModeRequested, static_cast<int>(smmuArg), __ATOMIC_RELEASE);
-    }
     gUsb3Oid.oid_parent = &sysctl__kern_children;
     gUsb3Oid.oid_number = OID_AUTO;
     gUsb3Oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
@@ -532,16 +487,6 @@ static void registerUsb3Control()
     gU2CfgOid.oid_descr = "Host GUSB2PHYCFG[8,6]: 0=0x000 (default), 1=0x140, 2=0x100";
     gU2CfgOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gU2CfgOid);
-
-    gSmmuModeOid.oid_parent = &sysctl__kern_children;
-    gSmmuModeOid.oid_number = OID_AUTO;
-    gSmmuModeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    gSmmuModeOid.oid_name = "tb710fu_otg_smmu";
-    gSmmuModeOid.oid_handler = smmuModeControl;
-    gSmmuModeOid.oid_fmt = "I";
-    gSmmuModeOid.oid_descr = "Next host entry SMMU bank 62 mode: 0=UEFI bypass (default), 1=Stage-1 Normal-NC (0x44)";
-    gSmmuModeOid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gSmmuModeOid);
 }
 
 static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
@@ -700,7 +645,6 @@ static bool configureHostLink(volatile uint32_t *g, volatile uint32_t *qs, bool 
 }
 
 static bool gHostErrataSaved = false;
-static bool gHostUtmiClockActive = false;
 static uint32_t gSavedGuctl1 = 0u;
 static uint32_t gSavedGuctl2 = 0u;
 static uint32_t gSavedGuctl3 = 0u;
@@ -713,8 +657,10 @@ static uint32_t gSavedGfladj = 0u;
 //   GFLADJ_REFCLK_240MHZDECR_PLS1 = 1 << 31 (0x80000000)
 constexpr uint32_t kFactoryGfladj19p2M = 0x8c00c8a0u;
 constexpr uint32_t kFactoryGfladjMask  = 0xffbfffbfu;
-constexpr uint32_t kHostGuctl1Mask     = (1u << 31) | (1u << 24) | (7u << 21) | (7u << 15) | (1u << 8);
-constexpr uint32_t kHostGuctl1Set      = (1u << 31) | (1u << 24) | (1u << 21) | (7u << 15) | (1u << 8);
+// Keep SuperSpeed bit 17 untouched so Direct Type-C 5 Gbps U-disk matches v9 100%,
+// while disabling FSLS/HS ParkMode (bits 16:15) for USB 2.0 Hub multi-packet transfers.
+constexpr uint32_t kHostGuctl1Mask     = (1u << 31) | (1u << 24) | (7u << 21) | (3u << 15) | (1u << 8);
+constexpr uint32_t kHostGuctl1Set      = (1u << 31) | (1u << 24) | (1u << 21) | (3u << 15) | (1u << 8);
 
 static void applyFactoryHostRegisters(volatile uint32_t *gblVa, uint32_t ip, bool host)
 {
@@ -722,10 +668,7 @@ static void applyFactoryHostRegisters(volatile uint32_t *gblVa, uint32_t ip, boo
     const uint32_t u2Bits = host ? (u2Mode == 1 ? 0x140u : (u2Mode == 2 ? 0x100u : 0u)) : 0u;
     gblVa[0x200 / 4] = (gblVa[0x200 / 4] & ~0x140u) | u2Bits;
 
-    // Factory GSBUSCFG0 (0xc100): snps,incr-burst-type-adjustment = <1, 4, 8, 16> -> 0x0000000e
-    // (never assert 0xbbbb0000 in axuser/reqinfo, which triggers QSMMU500 CB_FSR.UUT=0x400).
     if (host) {
-        gblVa[0x100 / 4] = (gblVa[0x100 / 4] & 0x0000ff00u) | 0x0000000eu;
         // Ensure GUCTL[31:22] REFCLKPER = 52 ns (0x34) for 19.2 MHz ref_clk.
         gblVa[0x12c / 4] = (gblVa[0x12c / 4] & ~(0x3ffu << 22)) | (52u << 22);
     }
@@ -742,17 +685,7 @@ static void applyFactoryHostRegisters(volatile uint32_t *gblVa, uint32_t ip, boo
             gSavedGfladj = gblVa[0x630 / 4] & kFactoryGfladjMask;
             gHostErrataSaved = true;
         }
-        // Factory dwc3_core_init + dwc3_otg_start_host + Hub multi-packet ParkMode disable:
-        //   GUCTL1 (0xc11c): DEV_L1_EXIT_BY_HW(31) | L1_SUSP_THRLD_EN_FOR_HOST(24) |
-        //                    IP_GAP_ADD_ON=1(21) | PARKMODE_DISABLE_{FSLS,HS,SS}(17:15) | bit(8)
-        //   GUCTL2 (0xc608): RST_ACTBITLATER(14) per snps,ssp-u3-u0-quirk
-        //   GUCTL3 (0xc60c): SVC_OPP_PER_HS(16)
-        //   GFLADJ (0xc630): 0x8c00c8a0 exact 19.2 MHz -> 125 us USB2 SOF microframe timing
-        uint32_t guctl1 = (gblVa[0x11c / 4] & ~kHostGuctl1Mask) | kHostGuctl1Set;
-        if (gHostUtmiClockActive) {
-            guctl1 |= (1u << 26);
-        }
-        gblVa[0x11c / 4] = guctl1;
+        gblVa[0x11c / 4] = (gblVa[0x11c / 4] & ~kHostGuctl1Mask) | kHostGuctl1Set;
         gblVa[0x608 / 4] = gblVa[0x608 / 4] | (1u << 14);
         gblVa[0x60c / 4] = gblVa[0x60c / 4] | (1u << 16);
         gblVa[0x630 / 4] = (gblVa[0x630 / 4] & ~kFactoryGfladjMask) | kFactoryGfladj19p2M;
@@ -890,11 +823,11 @@ bool switchDwc3Role(bool host)
     }
 
     // Set PRTCAPDIR (1=Host, 2=Device) + DSBLCLKGTNG (bit 0 per snps,disable-clk-gating)
-    // Keep GSBUSCFG0 at factory 0x0000000e (INCR4|8|16, standard SMMU Stage-1 WB-ISH DMA).
+    // Set GSBUSCFG0[31:16] = 0xbbbb (cacheable AXI reqinfo matching WB-ISH SMMU bank 62 + CPU WB buffers).
     if (host) {
         *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12) | 1u;
         barrier();
-        gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ff00u) | 0x0000000eu;
+        gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u;
         gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14) | kSparseControl; // GUCTL: HSTINAUTORETRY | SPRSCTRLTRANSEN
         barrier();
         for (unsigned i = 0; i < 100 && (gbl.va[0x118 / 4] & 3u) != 1u; ++i) IODelay(100);
@@ -949,13 +882,13 @@ static void reassertDwc3HostAfterHcrst()
     applyFactoryHostRegisters(gva, ipPost, true);
     const uint32_t suspend = Usb3Phy::state.suspendAfterStart ? (1u << 17) : 0u;
     gva[0x2c0 / 4] = (gva[0x2c0 / 4] & ~((1u << 27) | (1u << 17))) | suspend;
-    if (Usb3Phy::state.linkConfigured && !gHostUtmiClockActive) {
+    if (Usb3Phy::state.linkConfigured) {
         if (forceGen1Post) {
             gva[kLinkControl] = gva[kLinkControl] | (1u << 10);
         }
         gva[kLinkLfpsRxTim] = (gva[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
     }
-    gva[0x100 / 4] = (gva[0x100 / 4] & 0x0000ff00u) | 0x0000000eu;
+    gva[0x100 / 4] = (gva[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u;
     gva[0x12c / 4] = gva[0x12c / 4] | (1u << 14) | kSparseControl;
     barrier();
 }
@@ -1775,14 +1708,14 @@ static bool haltXhci(volatile uint32_t *op);
 static int restoreDevice(bool restoreRepeater, bool restoreController)
 {
     __atomic_store_n(&gXhciPostResetPending, false, __ATOMIC_RELEASE);
-    gHostUtmiClockActive = false;
     unmapMmio(gHostDwc3Gbl);
     unmapMmio(gGicDist);
     if (restoreRepeater && !repeaterSetHostMode(false)) return -34;
     if (restoreController && !switchDwc3Role(false)) return -35;
     if (Usb3Phy::state.ready) Usb3Phy::stop();
     if (gSmmuRestorePending && !ensureSmmuCoherent(false)) return -36;
-    printf("TB710FU OTG: CDC mapping ready slot=%u bank=%u\n", gSmmuSlot, gSmmuBank);
+    printf("TB710FU OTG: CDC mapping restored bank=%u cbar=%08x sctlr=%08x\n",
+           gSmmuBank, gSmmuSavedCbar, gSmmuSavedSctlr);
     if (tb710fu_cdc_reclaim_from_host) tb710fu_cdc_reclaim_from_host();
     return 5;
 }
@@ -1798,7 +1731,6 @@ static OtgRole hostStartFailed(int failure, bool restoreRepeater, bool restoreCo
 static OtgRole enterHostMode()
 {
     gOtgStage = 10;
-    gHostUtmiClockActive = false;
     if (!gXhciVtableReady || !gXhciMeta) {
         gOtgStage = -10;
         printf("TB710FU OTG: AppleUSBXHCI runtime subclass not ready\n");
@@ -1888,13 +1820,16 @@ static OtgRole enterHostMode()
         OSObject *object = gXhciMeta->alloc();
         IOService *host = OSDynamicCast(IOService, object);
         if (host && host->init()) {
-            // Keep AppleUSBHostController::init's native ARM64 non-coherent DMA options
-            // (0x703 / 0x700 kIOMapInhibitCache) untouched so CPU Normal-NC DRAM writes/reads
-            // match DWC3 GSBUSCFG0=0x0000000e (non-LLCC-allocating) & SMMU bank 62 Non-Cacheable!
-            const auto *xhciBytes = reinterpret_cast<const uint8_t *>(host);
-            const uint32_t ctrlOpts = *reinterpret_cast<const uint32_t *>(xhciBytes + 0x5acu);
-            const uint32_t ioOpts   = *reinterpret_cast<const uint32_t *>(xhciBytes + 0x5b0u);
-            printf("TB710FU OTG: xhci non-coherent DMA opts ctrl=%08x io=%08x\n", ctrlOpts, ioOpts);
+            // Exact v9 proven coherent DMA options matching WB-ISH SMMU bank 62 + GSBUSCFG0=0xbbbb000e.
+            auto *xhciBytes = reinterpret_cast<uint8_t *>(host);
+            auto *ctrlBufOpts = reinterpret_cast<uint32_t *>(xhciBytes + 0x5acu);
+            auto *ioBufOpts   = reinterpret_cast<uint32_t *>(xhciBytes + 0x5b0u);
+            const uint32_t prevCtrlOpts = *ctrlBufOpts;
+            const uint32_t prevIoOpts   = *ioBufOpts;
+            *ctrlBufOpts = prevCtrlOpts & ~0x0f00u;
+            *ioBufOpts   = (prevIoOpts & ~0x0f00u) | 0x2u;
+            printf("TB710FU OTG: xhci coherent DMA opts ctrl=%08x->%08x io=%08x->%08x\n",
+                   prevCtrlOpts, *ctrlBufOpts, prevIoOpts, *ioBufOpts);
 
             host->setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
             host->setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
@@ -1940,13 +1875,13 @@ static OtgRole enterHostMode()
             // and re-apply LLUCTL Gen1 (5 Gbps) + LU3LFPSRXTIM (300 ns U3 exit) wiped by USBCMD.HCRST!
             const uint32_t suspend = Usb3Phy::state.suspendAfterStart ? (1u << 17) : 0u;
             gbl.va[0x2c0 / 4] = (pipeBefore & ~((1u << 27) | (1u << 17))) | suspend;
-            if (Usb3Phy::state.linkConfigured && !gHostUtmiClockActive) {
+            if (Usb3Phy::state.linkConfigured) {
                 if (forceGen1Post) {
                     gbl.va[kLinkControl] = gbl.va[kLinkControl] | (1u << 10);
                 }
                 gbl.va[kLinkLfpsRxTim] = (gbl.va[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
             }
-            gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ff00u) | 0x0000000eu;
+            gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
             gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14) | kSparseControl;
             barrier();
             if (Usb3Phy::state.sparseControl)
@@ -2150,32 +2085,22 @@ static bool flipLiveUsb3Polarity()
     return ok;
 }
 
-static void switchLiveHostToUtmiClock(bool stopUsb3Phy)
+static void fallbackLiveUsb3ToUsb2()
 {
-    if (!Usb3Phy::state.ready && gHostUtmiClockActive) return;
+    if (!Usb3Phy::state.ready) return;
     MmioRegion gbl = {}, scratch = {};
     if (mapMmio(gbl, kDwc3GlobalBase, 0x2000) && mapMmio(scratch, kQscratchBase & ~0xfffULL, 0x1000)) {
         volatile uint32_t *qs = scratch.va + ((kQscratchBase & 0xfffULL) / 4);
         if ((gbl.va[0x120 / 4] >> 16) == 0x3331u) {
-            // Always restore 0xd000 link registers and clear st.linkConfigured BEFORE switching
-            // QSCRATCH off PIPE onto UTMI so leaveHostMode never accesses 0xd000 with PIPE gated!
             (void)configureHostLink(gbl.va, qs, false, true);
         }
+        const auto irqState = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
         (void)selectPipeClock(qs, false);
-        gHostUtmiClockActive = true;
-        printf("TB710FU OTG: switched live host clock PIPE->UTMI guctl1=%08x extra=%08x qs=%08x stopPhy=%u\n",
-               gbl.va[0x11c / 4], qs[kExtraInput], qs[0x8 / 4], stopUsb3Phy ? 1u : 0u);
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, irqState);
     }
     unmapMmio(scratch);
     unmapMmio(gbl);
-    if (stopUsb3Phy && Usb3Phy::state.ready) {
-        Usb3Phy::stop();
-    }
-}
-
-static void fallbackLiveUsb3ToUsb2()
-{
-    switchLiveHostToUtmiClock(true);
+    Usb3Phy::stop();
     printf("TB710FU OTG: auto-powered down idle SuperSpeed PHY -> instant USB 2.0 fallback active\n");
 }
 
@@ -2353,15 +2278,6 @@ static void otgWorker(void *, wait_result_t)
                                    samples, states, events, p1, p2, wc,
                                    gSsWrites[0], gSsWrites[1], gSsWrites[2], gSsWrites[3]);
                             samples = 220;
-                            // Per Qualcomm dwc3_msm_host_notifier -> dwc3_msm_host_ss_powerdown:
-                            // if a USB 2.0 device/hub is active on Root Port 1 with no SuperSpeed link
-                            // on Root Port 2 (e.g. USB2+HDMI DP Alt-Mode dock), switch DWC3 off the
-                            // unlinked PIPE clock onto UTMI while keeping Combo PHY alive if DP is active.
-                            if ((p1 & 1u) != 0u && (p2 & 1u) == 0u && !gHostUtmiClockActive) {
-                                IOLockUnlock(gRoleLock);
-                                switchLiveHostToUtmiClock(!dpWanted);
-                                IOLockLock(gRoleLock);
-                            }
                         } else if (samples % 50u) {
                             continue;
                         }
