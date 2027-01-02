@@ -422,6 +422,14 @@ static struct sysctl_oid gUsb3Oid;
 //   2           = ENBLSLPM only (0x100)
 static int gU2CfgRequested = 0;
 static struct sysctl_oid gU2CfgOid;
+// Control-transfer sparse scheduling policy in Host mode:
+//   0 = GUCTL.SPRSCTRLTRANSEN=0, UsbHostControllerControlRequestPolicy=0
+//   1 = GUCTL.SPRSCTRLTRANSEN=1, UsbHostControllerControlRequestPolicy=1 (default: AppleUSBXHCISparseRequestPool + DWC3 sparse)
+//   2 = GUCTL.SPRSCTRLTRANSEN=0, UsbHostControllerControlRequestPolicy=1 (software sparse pool only)
+//   3 = GUCTL.SPRSCTRLTRANSEN=1, UsbHostControllerControlRequestPolicy=0 (hardware sparse bit only)
+static int gSparseRequested = 1;
+static struct sysctl_oid gSparseOid;
+static void applyLiveSparsePolicy(int mode);
 
 static void applyLiveGusb2PhyCfg(int mode)
 {
@@ -458,6 +466,17 @@ static int usb3Control(struct sysctl_oid *oid, void *, int, struct sysctl_req *r
     return 0;
 }
 
+static int sparseControlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gSparseRequested, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oid, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 3) return EINVAL;
+    __atomic_store_n(&gSparseRequested, value, __ATOMIC_RELEASE);
+    applyLiveSparsePolicy(value);
+    return 0;
+}
+
 static void registerUsb3Control()
 {
     uint32_t usb3Arg = 0;
@@ -467,6 +486,10 @@ static void registerUsb3Control()
     uint32_t u2Arg = 0;
     if (PE_parse_boot_argn("tb710fu-otg-u2cfg", &u2Arg, sizeof(u2Arg)) && u2Arg <= 2u) {
         __atomic_store_n(&gU2CfgRequested, static_cast<int>(u2Arg), __ATOMIC_RELEASE);
+    }
+    uint32_t sparseArg = 0;
+    if (PE_parse_boot_argn("tb710fu-otg-sparse", &sparseArg, sizeof(sparseArg)) && sparseArg <= 3u) {
+        __atomic_store_n(&gSparseRequested, static_cast<int>(sparseArg), __ATOMIC_RELEASE);
     }
     gUsb3Oid.oid_parent = &sysctl__kern_children;
     gUsb3Oid.oid_number = OID_AUTO;
@@ -487,6 +510,16 @@ static void registerUsb3Control()
     gU2CfgOid.oid_descr = "Host GUSB2PHYCFG[8,6]: 0=0x000 (default), 1=0x140, 2=0x100";
     gU2CfgOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gU2CfgOid);
+
+    gSparseOid.oid_parent = &sysctl__kern_children;
+    gSparseOid.oid_number = OID_AUTO;
+    gSparseOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gSparseOid.oid_name = "tb710fu_otg_sparse";
+    gSparseOid.oid_handler = sparseControlSysctl;
+    gSparseOid.oid_fmt = "I";
+    gSparseOid.oid_descr = "Control transfer sparse policy: 0=off/off, 1=hw+sw (default), 2=sw-only, 3=hw-only";
+    gSparseOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gSparseOid);
 }
 
 static bool selectPipeClock(volatile uint32_t *qs, bool superspeed)
@@ -604,6 +637,8 @@ constexpr uint32_t kLfpsU3ExitMask = (0xffu << 16) | 0xffu;
 constexpr uint32_t kLfpsU3Exit300ns = (6u << 16) | 5u;
 // Qualcomm dwc3_msm host start: schedule control stages in separate microframes.
 constexpr uint32_t kSparseControl = 1u << 17; // GUCTL.SPRSCTRLTRANSEN
+static inline bool sparseHwWanted(int mode) { return mode == 1 || mode == 3; }
+static inline uint32_t sparseSwPolicyWanted(int mode) { return (mode == 1 || mode == 2) ? 1u : 0u; }
 
 static bool configureHostLink(volatile uint32_t *g, volatile uint32_t *qs, bool host, bool gen1)
 {
@@ -800,8 +835,11 @@ bool switchDwc3Role(bool host)
         // active so PIPE clock gating never stalls U3->U0 LFPS exit on SCSI/Bulk I/O.
         phy.suspendAfterStart = usb3Mode == 7 && phy.ready && phy.linkConfigured;
     }
-    // Factory dwc3_otg_start_host unconditionally enables GUCTL.SPRSCTRLTRANSEN (bit 17)
-    // in Host mode so SETUP/DATA/STATUS stages run in separate microframes across USB2 Hubs.
+    // Match DWC3 GUCTL.SPRSCTRLTRANSEN (bit 17) to AppleUSBXHCISparseRequestPool
+    // (UsbHostControllerControlRequestPolicy=1) so short-packet Control IN transfers
+    // on Tier-2 devices behind USB 2.0 / 3.0 Hubs never arm Status Stage in the same doorbell.
+    const int sparseMode = __atomic_load_n(&gSparseRequested, __ATOMIC_ACQUIRE);
+    const bool hwSparse = sparseHwWanted(sparseMode);
     if (host && !phy.sparseControl) {
         phy.savedSparse = gbl.va[0x12c / 4] & kSparseControl;
         phy.sparseControl = true;
@@ -809,13 +847,15 @@ bool switchDwc3Role(bool host)
     if (phy.sparseControl) {
         volatile uint32_t &reg = gbl.va[0x12c / 4];
         const uint32_t old = reg;
-        const uint32_t wanted = host ? kSparseControl : phy.savedSparse;
+        const uint32_t wanted = host ? (hwSparse ? kSparseControl : 0u) : phy.savedSparse;
         reg = (old & ~kSparseControl) | wanted;
         barrier();
         const uint32_t actual = reg;
         if (!host) phy.sparseControl = false;
-        printf("TB710FU OTG: sparse host=%u guctl=%08x->%08x\n", host ? 1u : 0u, old, actual);
-        if (host && !(actual & kSparseControl)) {
+        printf("TB710FU OTG: sparse mode=%d host=%u hw=%u sw=%u guctl=%08x->%08x\n",
+               sparseMode, host ? 1u : 0u, hwSparse ? 1u : 0u,
+               sparseSwPolicyWanted(sparseMode), old, actual);
+        if (host && ((actual & kSparseControl) != wanted)) {
             unmapMmio(scratch);
             unmapMmio(gbl);
             return false;
@@ -828,7 +868,8 @@ bool switchDwc3Role(bool host)
         *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12) | 1u;
         barrier();
         gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u;
-        gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14) | kSparseControl; // GUCTL: HSTINAUTORETRY | SPRSCTRLTRANSEN
+        const uint32_t sparseBit = hwSparse ? kSparseControl : 0u;
+        gbl.va[0x12c / 4] = (gbl.va[0x12c / 4] & ~kSparseControl) | (1u << 14) | sparseBit; // GUCTL: HSTINAUTORETRY + configured SPRSCTRLTRANSEN
         barrier();
         for (unsigned i = 0; i < 100 && (gbl.va[0x118 / 4] & 3u) != 1u; ++i) IODelay(100);
     } else {
@@ -888,8 +929,10 @@ static void reassertDwc3HostAfterHcrst()
         }
         gva[kLinkLfpsRxTim] = (gva[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
     }
+    const int sparseMode = __atomic_load_n(&gSparseRequested, __ATOMIC_ACQUIRE);
+    const uint32_t sparseBit = sparseHwWanted(sparseMode) ? kSparseControl : 0u;
     gva[0x100 / 4] = (gva[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u;
-    gva[0x12c / 4] = gva[0x12c / 4] | (1u << 14) | kSparseControl;
+    gva[0x12c / 4] = (gva[0x12c / 4] & ~kSparseControl) | (1u << 14) | sparseBit;
     barrier();
 }
 
@@ -1485,7 +1528,7 @@ class Tb710fuOtgStatus : public IOService {
 public:
     void publishState(int mode, int role, int stage, uint32_t ucsiStatus,
                       uint32_t usbcmd, uint32_t usbsts, uint32_t portsc1, uint32_t portsc2,
-                      uint32_t devCount, uint32_t lastVidPid,
+                      uint32_t devCount, uint32_t ifcCount, int sparseMode, uint32_t lastVidPid,
                       const uint32_t (&irqDelivered)[kXhciIrCount], uint32_t irqEnabledMask)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
@@ -1498,6 +1541,8 @@ public:
         setProperty("Tb710fuOtgXhciPortsc1", static_cast<uint64_t>(portsc1), 32);
         setProperty("Tb710fuOtgXhciPortsc2", static_cast<uint64_t>(portsc2), 32);
         setProperty("Tb710fuOtgDevices", static_cast<uint64_t>(devCount), 32);
+        setProperty("Tb710fuOtgInterfaces", static_cast<uint64_t>(ifcCount), 32);
+        setProperty("Tb710fuOtgSparseMode", static_cast<uint64_t>(sparseMode), 32);
         setProperty("Tb710fuOtgUsb3PhyReady", Usb3Phy::state.ready);
         setProperty("Tb710fuOtgUsb3Reverse", Usb3Phy::state.reverse);
         setProperty("Tb710fuOtgUsb3ResetRequests", static_cast<uint64_t>(__atomic_load_n(&gSsResetRequests, __ATOMIC_RELAXED)), 32);
@@ -1536,6 +1581,38 @@ static Tb710fuOtgStatus *gStatusSvc = nullptr;
 static MmioRegion gXhciRegs = {};
 static MmioRegion gGicDist = {};
 
+static void applyLiveSparsePolicy(int mode)
+{
+    const bool hwSparse = sparseHwWanted(mode);
+    const uint32_t swPolicy = sparseSwPolicyWanted(mode);
+    if (gRoleLock) IOLockLock(gRoleLock);
+    if (gHostNub) {
+        if (OSData *polData = OSData::withBytes(&swPolicy, sizeof(swPolicy))) {
+            gHostNub->setProperty("usb-control-request-policy", polData);
+            polData->release();
+        }
+    }
+    if (gHostCtrl) {
+        gHostCtrl->setProperty("UsbHostControllerControlRequestPolicy",
+                               static_cast<uint64_t>(swPolicy), 32);
+    }
+    if (gRoleApplied == kRoleHost) {
+        MmioRegion gbl = {};
+        if (mapMmio(gbl, kDwc3GlobalBase, 0x1000)) {
+            const uint32_t cur = gbl.va[0x12c / 4];
+            if (cur != UINT32_MAX) {
+                const uint32_t next = (cur & ~kSparseControl) | (hwSparse ? kSparseControl : 0u);
+                gbl.va[0x12c / 4] = next;
+                barrier();
+                printf("TB710FU OTG: live sparse mode=%d hw=%u sw=%u guctl=%08x->%08x\n",
+                       mode, hwSparse ? 1u : 0u, swPolicy, cur, gbl.va[0x12c / 4]);
+            }
+            unmapMmio(gbl);
+        }
+    }
+    if (gRoleLock) IOLockUnlock(gRoleLock);
+}
+
 static void pinUsbPortsOn()
 {
     static const char *const kPortClasses[2] = { "AppleUSB20XHCIPort", "AppleUSB30XHCIPort" };
@@ -1558,7 +1635,8 @@ static void pinUsbPortsOn()
 
 static void updateHostTelemetry()
 {
-    uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, devCount = 0, lastVidPid = 0, devHash = 2166136261u;
+    uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, devCount = 0, ifcCount = 0, lastVidPid = 0, devHash = 2166136261u;
+    const int sparseMode = __atomic_load_n(&gSparseRequested, __ATOMIC_ACQUIRE);
     uint32_t irqDelivered[kXhciIrCount] = {};
     uint32_t irqEnabledMask = 0;
     static uint32_t sPrevDevCount = 0xffffffffu;
@@ -1590,8 +1668,10 @@ static void updateHostTelemetry()
             OSObject *vidObj = e ? e->copyProperty("idVendor") : nullptr;
             OSObject *pidObj = e ? e->copyProperty("idProduct") : nullptr;
             OSObject *locObj = e ? e->copyProperty("locationID") : nullptr;
-            OSObject *cfgObj = e ? e->copyProperty("bConfigurationValue") : nullptr;
-            OSObject *prdObj = e ? e->copyProperty("USB Product Name") : nullptr;
+            OSObject *cfgObj = e ? e->copyProperty("kUSBCurrentConfiguration") : nullptr;
+            if (!cfgObj && e) cfgObj = e->copyProperty("bConfigurationValue");
+            OSObject *prdObj = e ? e->copyProperty("kUSBProductString") : nullptr;
+            if (!prdObj && e) prdObj = e->copyProperty("USB Product Name");
             OSNumber *vid = OSDynamicCast(OSNumber, vidObj);
             OSNumber *pid = OSDynamicCast(OSNumber, pidObj);
             OSNumber *loc = OSDynamicCast(OSNumber, locObj);
@@ -1629,11 +1709,20 @@ static void updateHostTelemetry()
         OSSafeReleaseNULL(it);
         OSSafeReleaseNULL(match);
 
+        OSDictionary *ifcMatch = IOService::serviceMatching("IOUSBHostInterface");
+        OSIterator *ifcIt = ifcMatch ? IOService::getMatchingServices(ifcMatch) : nullptr;
+        while (ifcIt && ifcIt->getNextObject()) {
+            ++ifcCount;
+        }
+        OSSafeReleaseNULL(ifcIt);
+        OSSafeReleaseNULL(ifcMatch);
+        devHash = (devHash ^ (ifcCount << 16) ^ static_cast<uint32_t>(sparseMode)) * 16777619u;
+
         if (devCount != sPrevDevCount || devHash != sPrevDevHash) {
             sPrevDevCount = devCount;
             sPrevDevHash = devHash;
-            printf("TB710FU OTG: USB bus devices=%u last=%04x:%04x p1=%08x p2=%08x irqs=%u/%u/%u mask=%x kicks=%u db=%u/%u\n",
-                   devCount, lastVidPid >> 16, lastVidPid & 0xffffu, p1, p2,
+            printf("TB710FU OTG: USB bus devices=%u ifcs=%u sparse=%d last=%04x:%04x p1=%08x p2=%08x irqs=%u/%u/%u mask=%x kicks=%u db=%u/%u\n",
+                   devCount, ifcCount, sparseMode, lastVidPid >> 16, lastVidPid & 0xffffu, p1, p2,
                    irqDelivered[0], irqDelivered[1], irqDelivered[2], irqEnabledMask,
                    __atomic_load_n(&gSecondaryKicks, __ATOMIC_RELAXED),
                    __atomic_load_n(&gCmdDbCount, __ATOMIC_RELAXED),
@@ -1648,7 +1737,7 @@ static void updateHostTelemetry()
     if (gStatusSvc) {
         gStatusSvc->publishState(static_cast<int>(gOtgMode), gRoleApplied, gOtgStage,
                                  __atomic_load_n(&gLastUcsiStatus, __ATOMIC_ACQUIRE),
-                                 usbcmd, usbsts, p1, p2, devCount, lastVidPid,
+                                 usbcmd, usbsts, p1, p2, devCount, ifcCount, sparseMode, lastVidPid,
                                  irqDelivered, irqEnabledMask);
     }
 }
@@ -1813,10 +1902,16 @@ static OtgRole enterHostMode()
         const volatile uint32_t *preOp = gXhciRegs.va + capLen / 4u;
         printf("TB710FU OTG: pre-xhci ports=%08x/%08x cmd=%08x sts=%08x\n",
                preOp[0x400 / 4], preOp[0x410 / 4], preOp[0], preOp[1]);
+        const int sparseMode = __atomic_load_n(&gSparseRequested, __ATOMIC_ACQUIRE);
+        const uint32_t swPolicy = sparseSwPolicyWanted(sparseMode);
         Tb710fuUsbHostNub::route(gHostNub, gXhciRegs.va + runtimeOffset / 4u,
                                  gXhciRegs.va + capLen / 4u, gGicDist.va);
         gHostNub->setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
         gHostNub->setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
+        if (OSData *polData = OSData::withBytes(&swPolicy, sizeof(swPolicy))) {
+            gHostNub->setProperty("usb-control-request-policy", polData);
+            polData->release();
+        }
         OSObject *object = gXhciMeta->alloc();
         IOService *host = OSDynamicCast(IOService, object);
         if (host && host->init()) {
@@ -1833,6 +1928,10 @@ static OtgRole enterHostMode()
 
             host->setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
             host->setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
+            host->setProperty("UsbHostControllerControlRequestPolicy",
+                              static_cast<uint64_t>(swPolicy), 32);
+            printf("TB710FU OTG: xhci control request policy=%u (sparseMode=%d)\n",
+                   swPolicy, sparseMode);
             if (host->attach(gHostNub)) {
                 started = host->start(gHostNub);
                 if (!started) {
@@ -1881,11 +1980,14 @@ static OtgRole enterHostMode()
                 }
                 gbl.va[kLinkLfpsRxTim] = (gbl.va[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
             }
+            const int postSparseMode = __atomic_load_n(&gSparseRequested, __ATOMIC_ACQUIRE);
+            const uint32_t postSparseBit = sparseHwWanted(postSparseMode) ? kSparseControl : 0u;
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
-            gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14) | kSparseControl;
+            gbl.va[0x12c / 4] = (gbl.va[0x12c / 4] & ~kSparseControl) | (1u << 14) | postSparseBit;
             barrier();
             if (Usb3Phy::state.sparseControl)
-                printf("TB710FU OTG: sparse post-xhci guctl=%08x\n", gbl.va[0x12c / 4]);
+                printf("TB710FU OTG: sparse post-xhci mode=%d guctl=%08x\n",
+                       postSparseMode, gbl.va[0x12c / 4]);
             volatile uint32_t *op = gXhciRegs.va + capLen / 4u;
             if (Usb3Phy::state.linkConfigured) {
                 // Clear U1/U2 LPM timeouts on SS Port 2 per SM8650 snps,dis-u1/u2-entry-quirk.
