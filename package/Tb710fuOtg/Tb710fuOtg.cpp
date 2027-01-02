@@ -199,30 +199,47 @@ bool repeaterSetHostMode(bool host)
     }
     bool ok = false;
     if (apid >= 0 && mapMmio(chn, kSpmiChnBase + 0x1000ULL * static_cast<uint64_t>(apid), 0x1000)) {
-        // Lenovo TB710FU merged_12.dtb defines NO qcom,param-override-seq on pm8550b-eusb2-repeater:
-        // restore PM8550B's genuine pre-CDC boot OTP calibration in Host mode (clearing CDC's
-        // 08/03/05 phone overrides that over-drove HS current and raised RX squelch behind USB2 Hubs).
-        uint8_t otp51 = 0u, otp54 = 0u, otp57 = 0u;
-        const bool hasOtp = tb710fu_cdc_repeater_boot_tune &&
-                            tb710fu_cdc_repeater_boot_tune(&otp51, &otp54, &otp57) != 0;
-        const uint8_t want51 = host ? otp51 : 0x08u;
-        const uint8_t want54 = host ? otp54 : 0x03u;
-        const uint8_t want57 = host ? otp57 : 0x05u;
-        const uint8_t force = host ? (1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
+        const uint64_t obsBytes = 0x20ULL * (static_cast<uint64_t>(apid) + 1ULL);
+        volatile uint32_t *obsApid = nullptr;
+        if (mapMmio(obs, kSpmiObsBase, (obsBytes < 0x1000ULL) ? 0x1000ULL : obsBytes)) {
+            obsApid = obs.va + (0x20u * static_cast<uint32_t>(apid)) / 4u;
+        }
 
+        static bool gLoggedPreRepeater = false;
+        if (!gLoggedPreRepeater && obsApid) {
+            uint8_t pre[12] = {};
+            for (unsigned r = 0; r < 12u; ++r) {
+                (void)spmiReadByte(obsApid, static_cast<uint8_t>(0x50u + r), pre[r]);
+            }
+            gLoggedPreRepeater = true;
+            printf("TB710FU OTG: PM8550B boot tune[50..5b]=%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x\n",
+                   pre[0], pre[1], pre[2], pre[3], pre[4], pre[5],
+                   pre[6], pre[7], pre[8], pre[9], pre[10], pre[11]);
+        }
+
+        // Lenovo TB710FU factory DTBO (qcom,eusb2-repeater@fd00) defines ZERO qcom,param-override-seq
+        // and ZERO qcom,param-override-seq-host: all 12 override registers 0x50..0x5b must be 0x00 in
+        // Host mode so PM8550B uses its genuine internal OTP fuse calibration (Silicium UEFI pre-wrote
+        // phone overrides 08/03/05 before XNU booted, causing 2-hop USB2 Hub RX squelch/CRC errors).
+        const uint8_t force = host ? (1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
         (void)spmiWriteByte(chn.va, 0x46u, 0x00u);
         IODelay(100);
-        ok = spmiWriteByte(chn.va, 0x46u, 0x80u) &&
-             spmiWriteByte(chn.va, 0x51u, want51) &&
-             spmiWriteByte(chn.va, 0x54u, want54) &&
-             spmiWriteByte(chn.va, 0x57u, want57) &&
+        ok = spmiWriteByte(chn.va, 0x46u, 0x80u);
+        for (uint8_t reg = 0x50u; reg <= 0x5bu && ok; ++reg) {
+            uint8_t val = 0x00u;
+            if (!host) {
+                if (reg == 0x51u) val = 0x08u;
+                else if (reg == 0x54u) val = 0x03u;
+                else if (reg == 0x57u) val = 0x05u;
+            }
+            ok = spmiWriteByte(chn.va, reg, val);
+        }
+        ok = ok &&
              spmiWriteByte(chn.va, 0xe8u, force) &&
              spmiWriteByte(chn.va, 0xedu, force);
 
-        uint8_t rptrSt = 0u, rd51 = want51, rd54 = want54, rd57 = want57;
-        const uint64_t obsBytes = 0x20ULL * (static_cast<uint64_t>(apid) + 1ULL);
-        if (mapMmio(obs, kSpmiObsBase, (obsBytes < 0x1000ULL) ? 0x1000ULL : obsBytes)) {
-            volatile uint32_t *obsApid = obs.va + (0x20u * static_cast<uint32_t>(apid)) / 4u;
+        uint8_t rptrSt = 0u, rd51 = 0xffu, rd54 = 0xffu, rd57 = 0xffu;
+        if (obsApid) {
             for (unsigned p = 0; p < 50u; ++p) {
                 if (spmiReadByte(obsApid, 0x08u, rptrSt) && (rptrSt & 0x80u) != 0u) break;
                 IODelay(20);
@@ -232,8 +249,8 @@ bool repeaterSetHostMode(bool host)
             (void)spmiReadByte(obsApid, 0x57u, rd57);
         }
         reinitSnpsEusb2Phy();
-        printf("TB710FU OTG: PM8550B+eUSB2 host=%u force=%02x st=%02x tune=%02x/%02x/%02x otp=%u ok=%u\n",
-               host ? 1u : 0u, force, rptrSt, rd51, rd54, rd57, hasOtp ? 1u : 0u, ok ? 1u : 0u);
+        printf("TB710FU OTG: PM8550B+eUSB2 host=%u force=%02x st=%02x tune=%02x/%02x/%02x ok=%u\n",
+               host ? 1u : 0u, force, rptrSt, rd51, rd54, rd57, ok ? 1u : 0u);
     }
     unmapMmio(obs);
     unmapMmio(chn);
@@ -814,8 +831,10 @@ class Tb710fuXhciMetaClass;
 static Tb710fuXhciMetaClass *gXhciMeta = nullptr;
 static void *gXhciVtable[tb710fu_otg_abi::kXhciSlotCount] __attribute__((aligned(16)));
 static bool gXhciVtableReady = false;
+static uint32_t gXhciCapLen = 0x20u;
 static uint32_t gXhciDboff = 0;
 static uint32_t gDb1Count = 0;
+static uint32_t gCmdDbCount = 0;
 static uint32_t gSsResetRequests = 0;
 static uint32_t gSsResetBefore = 0;
 static uint32_t gSsResetWrite = 0;
@@ -823,6 +842,29 @@ static uint32_t gSsWriteCount = 0;
 static uint32_t gSsWrites[8] = {};
 static uint32_t gSsGuard = 0;
 static uint32_t gSsBlocked = 0;
+static bool gXhciPostResetPending = false;
+static MmioRegion gHostDwc3Gbl = {};
+
+static void reassertDwc3HostAfterHcrst()
+{
+    volatile uint32_t *gva = gHostDwc3Gbl.va;
+    if (!gva) return;
+    const uint32_t ipPost = gva[0x120 / 4] >> 16;
+    if (ipPost == 0u || ipPost == 0xffffu) return;
+    const bool forceGen1Post = (__atomic_load_n(&gUsb3Requested, __ATOMIC_ACQUIRE) != 1);
+    applyFactoryHostRegisters(gva, ipPost, true);
+    const uint32_t suspend = Usb3Phy::state.suspendAfterStart ? (1u << 17) : 0u;
+    gva[0x2c0 / 4] = (gva[0x2c0 / 4] & ~((1u << 27) | (1u << 17))) | suspend;
+    if (Usb3Phy::state.linkConfigured) {
+        if (forceGen1Post) {
+            gva[kLinkControl] = gva[kLinkControl] | (1u << 10);
+        }
+        gva[kLinkLfpsRxTim] = (gva[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
+    }
+    gva[0x100 / 4] = (gva[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u;
+    gva[0x12c / 4] = gva[0x12c / 4] | (1u << 14) | kSparseControl;
+    barrier();
+}
 
 // Slot 7: getMetaClass()
 static const OSMetaClass *tb710fu_xhci_getMetaClass(const void *)
@@ -852,57 +894,108 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
     return static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
 }
 
-// Slot 420: regWrite32(uint64_t base, uint32_t offset, uint32_t value)
-// Enforce snps,usb2-lpm-disable (clear PORTPMSC1.HLE) and prevent USB2 Port 1 from
-// entering U3 suspend (PLS=3) during enumeration.
-static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
+static uint32_t resolveXhciRegOffset(const void *self, uint64_t base, uint32_t offset,
+                                     volatile uint32_t *&outOpBase)
 {
-    const uint32_t pageOff = static_cast<uint32_t>((base + offset) & 0xfffu);
-    if (gXhciDboff != 0u && pageOff == ((gXhciDboff + 4u) & 0xfffu)) {
-        __atomic_fetch_add(&gDb1Count, 1u, __ATOMIC_RELAXED);
+    outOpBase = nullptr;
+    const uint32_t capLen = __atomic_load_n(&gXhciCapLen, __ATOMIC_RELAXED);
+    if (self && capLen >= 0x20u) {
+        const uint64_t opBase = *reinterpret_cast<const uint64_t *>(
+            reinterpret_cast<const uint8_t *>(self) + 0x658u);
+        if (opBase > capLen) {
+            outOpBase = reinterpret_cast<volatile uint32_t *>(opBase);
+            const uint64_t xhciBase = opBase - capLen;
+            const uint64_t addr = base + offset;
+            if (addr >= xhciBase && (addr - xhciBase) < 0x8000ULL) {
+                return static_cast<uint32_t>(addr - xhciBase);
+            }
+        }
     }
-    if (pageOff == 0x430u) {
+    return static_cast<uint32_t>((base + offset) & 0xfffu);
+}
+
+static void checkPendingPostHcrst(volatile uint32_t *opPtr)
+{
+    if (!opPtr || !__atomic_load_n(&gXhciPostResetPending, __ATOMIC_ACQUIRE)) return;
+    if ((opPtr[0] & 2u) == 0u && (opPtr[1] & (1u << 11)) == 0u) {
+        if (__atomic_exchange_n(&gXhciPostResetPending, false, __ATOMIC_ACQ_REL)) {
+            reassertDwc3HostAfterHcrst();
+            if (Usb3Phy::state.linkConfigured) {
+                opPtr[0x414 / 4] = opPtr[0x414 / 4] & ~0x0001ffffu;
+                barrier();
+            }
+        }
+    }
+}
+
+// Slot 420: regWrite32(uint64_t base, uint32_t offset, uint32_t value)
+// Enforce snps,usb2-lpm-disable, re-assert DWC3 Global/Link registers immediately after any
+// USBCMD.HCRST completes, and ensure Normal-WB -> Device-MMIO ordering via pre/post barriers.
+static void tb710fu_xhci_regWrite32(void *self, uint64_t base, uint32_t offset, uint32_t value)
+{
+    volatile uint32_t *opPtr = nullptr;
+    const uint32_t regOff = resolveXhciRegOffset(self, base, offset, opPtr);
+    const uint32_t capLen = __atomic_load_n(&gXhciCapLen, __ATOMIC_RELAXED);
+
+    if (regOff == capLen && (value & 2u) != 0u) {
+        __atomic_store_n(&gXhciPostResetPending, true, __ATOMIC_RELEASE);
+    } else {
+        checkPendingPostHcrst(opPtr);
+    }
+
+    if (gXhciDboff != 0u) {
+        if (regOff == gXhciDboff) {
+            __atomic_fetch_add(&gCmdDbCount, 1u, __ATOMIC_RELAXED);
+        } else if (regOff >= gXhciDboff + 4u && regOff <= gXhciDboff + 256u) {
+            __atomic_fetch_add(&gDb1Count, 1u, __ATOMIC_RELAXED);
+        }
+    }
+
+    if (regOff == capLen + 0x410u) {
         const uint32_t idx = __atomic_fetch_add(&gSsWriteCount, 1u, __ATOMIC_RELAXED);
         if (idx < 8u) __atomic_store_n(&gSsWrites[idx], value, __ATOMIC_RELAXED);
-        // A U3 transition preceded the first EP0 doorbell on this port.
-        // Suppress only a link-state write to U3 during initial enumeration.
+        // Suppress only a software link-state write to U3 during initial SS enumeration.
         if ((value & 0x800101f2u) == 0x00010060u &&
             __atomic_load_n(&gSsGuard, __ATOMIC_ACQUIRE)) {
             value &= ~0x000101e0u;
             __atomic_fetch_add(&gSsBlocked, 1u, __ATOMIC_RELAXED);
         }
-    }
-    if (pageOff == 0x430u && (value & ((1u << 31) | (1u << 4)))) {
-        // Capture the first Port 2 reset request without changing the write.
-        if (__atomic_fetch_add(&gSsResetRequests, 1u, __ATOMIC_RELAXED) == 0) {
-            const uint32_t before = *reinterpret_cast<volatile uint32_t *>(base + offset);
-            __atomic_store_n(&gSsResetBefore, before, __ATOMIC_RELAXED);
-            __atomic_store_n(&gSsResetWrite, value, __ATOMIC_RELAXED);
+        if (value & ((1u << 31) | (1u << 4))) {
+            if (__atomic_fetch_add(&gSsResetRequests, 1u, __ATOMIC_RELAXED) == 0) {
+                const uint32_t before = *reinterpret_cast<volatile uint32_t *>(base + offset);
+                __atomic_store_n(&gSsResetBefore, before, __ATOMIC_RELAXED);
+                __atomic_store_n(&gSsResetWrite, value, __ATOMIC_RELAXED);
+            }
         }
-    } else if (pageOff == 0x434u) {
+    } else if (regOff == capLen + 0x414u) {
         // PORTPMSC2: enforce snps,dis-u1-entry-quirk / snps,dis-u2-entry-quirk (clear U1/U2 timeouts & FLA)
         value &= ~0x0001ffffu;
-    } else if (pageOff == 0x424u) {
+    } else if (regOff == capLen + 0x404u) {
         // PORTPMSC1 (xHCI 5.4.9.2): clear HLE (bit 16), L1 Device Slot [15:8], and RWE (bit 3)
         value &= ~0x0001ff08u;
-    } else if (pageOff == 0x42cu) {
+    } else if (regOff == capLen + 0x40cu) {
         // PORTHLPMC1: keep hardware BESL LPM disabled
         value = 0u;
-    } else if (pageOff == 0x420u) {
+    } else if (regOff == capLen + 0x400u) {
         // PORTSC1: block both L1 sleep (PLS=2) and U3 suspend (PLS=3) transitions when LWS=1
         const uint32_t pls = (value >> 5) & 0xfu;
         if ((value & (1u << 16)) && (pls == 2u || pls == 3u)) {
             value &= ~((1u << 16) | (0xfu << 5));
         }
     }
+    barrier();
     volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(base + offset);
     *at = value;
     barrier();
 }
 
 // Slot 421: regWrite64(uint64_t base, uint32_t offset, uint64_t value) -> hi-lo quirk
-static void tb710fu_xhci_regWrite64(void *, uint64_t base, uint32_t offset, uint64_t value)
+static void tb710fu_xhci_regWrite64(void *self, uint64_t base, uint32_t offset, uint64_t value)
 {
+    volatile uint32_t *opPtr = nullptr;
+    (void)resolveXhciRegOffset(self, base, offset, opPtr);
+    checkPendingPostHcrst(opPtr);
+    barrier();
     volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(base + offset);
     at[1] = static_cast<uint32_t>(value >> 32);
     barrier();
@@ -1143,7 +1236,7 @@ class Tb710fuUsbHostNub : public IOService {
         for (unsigned i = 0; i < kXhciIrCount; ++i) {
             state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
             nub = gActive;
-            if (nub && nub->runtime && (nub->enabledMask & (1u << i)) &&
+            if (nub && nub->runtime && (nub->enabledMask & (1u << i)) && !nub->sources[i].running &&
                 (nub->runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled) {
                 Source &entry = nub->sources[i];
                 const IOInterruptAction handler = entry.handler;
@@ -1161,8 +1254,39 @@ class Tb710fuUsbHostNub : public IOService {
         }
 
         state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
-        if (!dispatched) updateSpiMask();
+        (void)dispatched;
+        updateSpiMask();
+        if (gActive && !gSpiMasked) {
+            (void)gActive->pendSecondaryLocked();
+        }
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+    }
+
+    // Deliver ready secondary interrupters (1..2: all Transfer Rings) directly whenever
+    // GIC SPI 165 is temporarily masked by an un-drained Interrupter 0 event, preventing
+    // any dual-hub or setAddress poll-loop starvation between Interrupter 0 and Interrupter 1.
+    static void dispatchMaskedSecondaries()
+    {
+        for (unsigned i = 1; i < kXhciIrCount; ++i) {
+            auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+            Tb710fuUsbHostNub *nub = gActive;
+            if (nub && gSpiMasked && nub->runtime &&
+                (nub->enabledMask & (1u << i)) && !nub->sources[i].running &&
+                (nub->runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled) {
+                Source &entry = nub->sources[i];
+                const IOInterruptAction handler = entry.handler;
+                OSObject *target = entry.target;
+                void *refCon = entry.refCon;
+                entry.running = true;
+                ++entry.delivered;
+                __atomic_fetch_add(&gSecondaryKicks, 1u, __ATOMIC_RELAXED);
+                IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+                handler(target, refCon, nub, static_cast<int>(i));
+                state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+                entry.running = false;
+            }
+            IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        }
     }
 
     void drain(unsigned index)
@@ -1179,6 +1303,7 @@ class Tb710fuUsbHostNub : public IOService {
     IOReturn setSourceEnabled(int source, bool enabled)
     {
         if (static_cast<unsigned>(source) >= kXhciIrCount) return kIOReturnBadArgument;
+        bool needDirectDispatch = false;
         const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
         if (enabled && sources[source].handler) {
             enabledMask |= 1u << source;
@@ -1189,9 +1314,16 @@ class Tb710fuUsbHostNub : public IOService {
         // Zero-latency chaining: if a secondary interrupter already has another event
         // pending when IOKit re-enables it after WorkLoop drain, kick immediately.
         if (enabled && this == gActive) {
-            (void)pendSecondaryLocked();
+            if (!gSpiMasked) {
+                (void)pendSecondaryLocked();
+            } else if (source > 0) {
+                needDirectDispatch = true;
+            }
         }
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        if (needDirectDispatch) {
+            dispatchMaskedSecondaries();
+        }
         return kIOReturnSuccess;
     }
 
@@ -1231,16 +1363,24 @@ public:
 
     static bool pollSecondary()
     {
+        bool connected = false;
+        bool needDirect = false;
         const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
         Tb710fuUsbHostNub *nub = gActive;
-        bool connected = false;
         if (nub && nub->opRegs) {
             connected = ((nub->opRegs[0x400u / 4u] | nub->opRegs[0x410u / 4u]) & 1u) != 0;
             if (connected) {
-                (void)nub->pendSecondaryLocked();
+                if (!gSpiMasked) {
+                    (void)nub->pendSecondaryLocked();
+                } else {
+                    needDirect = true;
+                }
             }
         }
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        if (needDirect) {
+            dispatchMaskedSecondaries();
+        }
         return connected;
     }
 
@@ -1416,6 +1556,19 @@ static void updateHostTelemetry()
         }
         OSSafeReleaseNULL(it);
         OSSafeReleaseNULL(match);
+
+        static uint32_t sPrevDevCount = 0xffffffffu;
+        static uint32_t sPrevVidPid = 0xffffffffu;
+        if (devCount != sPrevDevCount || lastVidPid != sPrevVidPid) {
+            sPrevDevCount = devCount;
+            sPrevVidPid = lastVidPid;
+            printf("TB710FU OTG: USB bus devices=%u last=%04x:%04x p1=%08x p2=%08x irqs=%u/%u/%u mask=%x kicks=%u db=%u/%u\n",
+                   devCount, lastVidPid >> 16, lastVidPid & 0xffffu, p1, p2,
+                   irqDelivered[0], irqDelivered[1], irqDelivered[2], irqEnabledMask,
+                   __atomic_load_n(&gSecondaryKicks, __ATOMIC_RELAXED),
+                   __atomic_load_n(&gCmdDbCount, __ATOMIC_RELAXED),
+                   __atomic_load_n(&gDb1Count, __ATOMIC_RELAXED));
+        }
     }
     if (gStatusSvc) {
         gStatusSvc->publishState(static_cast<int>(gOtgMode), gRoleApplied, gOtgStage,
@@ -1461,6 +1614,7 @@ static bool prepareHostNub()
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
+        nub->setProperty("built-in", zero);
         if (nub->attach(IOService::getPlatform())) {
             gHostNub = nub;
             nub->registerService();
@@ -1478,6 +1632,8 @@ static bool haltXhci(volatile uint32_t *op);
 
 static int restoreDevice(bool restoreRepeater, bool restoreController)
 {
+    __atomic_store_n(&gXhciPostResetPending, false, __ATOMIC_RELEASE);
+    unmapMmio(gHostDwc3Gbl);
     unmapMmio(gGicDist);
     if (restoreRepeater && !repeaterSetHostMode(false)) return -34;
     if (restoreController && !switchDwc3Role(false)) return -35;
@@ -1558,7 +1714,13 @@ static OtgRole enterHostMode()
     if (!gGicDist.va) {
         mapMmio(gGicDist, kGicDistributor, 0x1000);
     }
+    if (!gHostDwc3Gbl.va) {
+        mapMmio(gHostDwc3Gbl, kDwc3GlobalBase, 0x2000);
+    }
     const uint32_t capLen = gXhciRegs.va ? (gXhciRegs.va[0] & 0xffu) : 0u;
+    if (capLen >= 0x20u) {
+        __atomic_store_n(&gXhciCapLen, capLen, __ATOMIC_RELAXED);
+    }
     const uint32_t runtimeOffset = gXhciRegs.va ? (gXhciRegs.va[0x18 / 4] & ~0x1fu) : 0u;
     if (gXhciRegs.va) gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
 
@@ -1567,6 +1729,7 @@ static OtgRole enterHostMode()
     if (gGicDist.va && capLen >= 0x20u && !(capLen & 3u) &&
         runtimeOffset && runtimeOffset <= 0x4000u - 0x20u * (kXhciIrCount + 1u) &&
         prepareHostNub()) {
+        __atomic_store_n(&gXhciPostResetPending, false, __ATOMIC_RELEASE);
         __atomic_store_n(&gSsResetRequests, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gSsResetBefore, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gSsResetWrite, 0u, __ATOMIC_RELAXED);
@@ -1582,6 +1745,20 @@ static OtgRole enterHostMode()
         OSObject *object = gXhciMeta->alloc();
         IOService *host = OSDynamicCast(IOService, object);
         if (host && host->init()) {
+            // Replicate AppleUSBXHCITR::start (0xfffffff00b4acb64..0xfffffff00b4acb78) for built-in
+            // cache-coherent DMA: AppleUSBHostController::init sets [this+0x5ac]=0x703 (Non-Cacheable)
+            // because _commpage_populate sets bit 0x800 on SM8650, which mismatched our WB-ISH SMMU
+            // Stage-1 + GSBUSCFG0=0xbbbb000e cache-allocating DMA on Event Rings & Hub SlotContexts!
+            auto *xhciBytes = reinterpret_cast<uint8_t *>(host);
+            auto *ctrlBufOpts = reinterpret_cast<uint32_t *>(xhciBytes + 0x5acu);
+            auto *ioBufOpts   = reinterpret_cast<uint32_t *>(xhciBytes + 0x5b0u);
+            const uint32_t prevCtrlOpts = *ctrlBufOpts;
+            const uint32_t prevIoOpts   = *ioBufOpts;
+            *ctrlBufOpts = prevCtrlOpts & ~0x0f00u;
+            *ioBufOpts   = (prevIoOpts & ~0x0f00u) | 0x2u;
+            printf("TB710FU OTG: xhci coherent DMA opts ctrl=%08x->%08x io=%08x->%08x\n",
+                   prevCtrlOpts, *ctrlBufOpts, prevIoOpts, *ioBufOpts);
+
             host->setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
             host->setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
             if (host->attach(gHostNub)) {
