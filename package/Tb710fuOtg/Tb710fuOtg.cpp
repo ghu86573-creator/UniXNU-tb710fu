@@ -1675,10 +1675,14 @@ static void updateHostTelemetry()
                 snaps[idx].cli = cliVal;
                 const char *s = prd ? prd->getCStringNoCopy() : nullptr;
                 if (s && s[0]) {
-                    strncpy(snaps[idx].name, s, sizeof(snaps[idx].name) - 1u);
-                    snaps[idx].name[sizeof(snaps[idx].name) - 1u] = '\0';
+                    unsigned k = 0;
+                    for (; k < sizeof(snaps[idx].name) - 1u && s[k]; ++k) {
+                        snaps[idx].name[k] = s[k];
+                    }
+                    snaps[idx].name[k] = '\0';
                 } else {
-                    strcpy(snaps[idx].name, "-");
+                    snaps[idx].name[0] = '-';
+                    snaps[idx].name[1] = '\0';
                 }
             }
         }
