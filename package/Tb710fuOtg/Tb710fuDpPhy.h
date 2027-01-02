@@ -230,10 +230,8 @@ static bool enableCoreClocks() {
 static bool initAux(bool reverse, bool dpOnly4Lane) {
     if (!ensureMapped()) return false;
     if (!gPhy.rail) {
-        // LDOG3 is a switch, not a reference-counted regulator. The role
-        // manager drains DP before stopping a live SuperSpeed owner.
-        if (!Usb3Phy::state.ready && (!tb710fu_cdc_usb3_supply || !tb710fu_cdc_usb3_supply(1))) {
-            printf("TB710FU DP: USB3/DP PHY supply enable failed\n");
+        if (!comboSupplyAndRefClkRetain(kComboUserDp)) {
+            printf("TB710FU DP: USB3/DP PHY supply+clkref enable failed\n");
             return false;
         }
         gPhy.rail = true;
@@ -625,11 +623,10 @@ static void powerOff(bool keepAux = false) {
     if (!keepAux) {
         gPhy.auxReady = false;
         gPhy.dpOnly4Lane = false;
-        if (gPhy.rail && !Usb3Phy::state.ready && !tb710fu_cdc_usb3_supply(0))
-            printf("TB710FU DP: LDOG3 release failed\n");
-        // USB3 may power the rail down during the next role handoff.
-        // Never reuse this session's vote on another cable.
-        gPhy.rail = false;
+        if (gPhy.rail) {
+            comboSupplyAndRefClkRelease(kComboUserDp);
+            gPhy.rail = false;
+        }
     }
     gPhy.linkRateMbps = 0;
     gPhy.lanes = 0;

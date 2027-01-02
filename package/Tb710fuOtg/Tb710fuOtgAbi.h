@@ -11,7 +11,9 @@ constexpr uint16_t kXhciVtablePtrDiv = 0xcda1u;
 constexpr uint32_t kSlotReleaseInt = 2u;
 constexpr uint32_t kSlotGetMetaClass = 7u;
 constexpr uint32_t kSlotDefaultPowerState = 292u;
+constexpr uint32_t kSlotGetLpmExitLatencyGated = 350u;
 constexpr uint32_t kSlotRegRead64 = 419u;
+constexpr uint32_t kSlotRegWrite32 = 420u;
 constexpr uint32_t kSlotRegWrite64 = 421u;
 
 static uint16_t kXhciSlotDiversity[kXhciSlotCount] __attribute__((section("__DATA,__data"))) = {

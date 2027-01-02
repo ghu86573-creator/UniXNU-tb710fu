@@ -104,6 +104,7 @@ static bool setAuxSource(uint32_t configuration)
 
 static bool orientation(bool &reverse)
 {
+    if (comboKnownOrientation(reverse)) return true;
     MmioRegion pin = {};
     if (!mapMmio(pin, kOrientation, 0x1000)) return false;
     const uint32_t first = read(pin, 4);
@@ -117,34 +118,39 @@ static bool orientation(bool &reverse)
 
 static void stop()
 {
+    const bool dpLive = comboHasActiveUser(kComboUserDp);
     if (state.started) {
         change(state.phy, kPcsReset, 1, 1);
         change(state.phy, kPcsStart, 3, 0);
         change(state.phy, kPcsPower, 1, 0);
+        if (dpLive) {
+            change(state.phy, 0x1cu, 0x0cu, 0x0cu); // Hold USB3 PCS in reset while keeping DP live
+        }
     }
     if (state.clocksChanged) {
-        // qmp_combo_com_exit asserts both resets before disabling PIPE.
-        // On this board a saved 0x80000001 means a halted clock. Replaying
-        // the enable bit after PCS startup left it running on reattachment.
+        // qmp_combo_com_exit asserts resets before disabling PIPE.
+        // Never assert kCommonReset or disable AUX/GDSC while DpPhy is live.
         change(state.domain, kPhyReset, 1, 1);
-        change(state.domain, kCommonReset, 1, 1);
+        if (!dpLive) change(state.domain, kCommonReset, 1, 1);
         IODelay(10);
         change(state.gcc, kPipe, 1, 0);
         change(state.gcc, kPipeSource, 3, state.pipeSource);
-        change(state.gcc, kCommonAux, 1, state.commonAux);
-        change(state.gcc, kAux, 1, state.aux);
-        if (!setAuxSource(state.auxConfig)) printf("TB710FU OTG: USB3 AUX restore timeout\n");
-        change(state.domain, kCommonReset, 1, state.commonReset);
+        if (!dpLive) {
+            change(state.gcc, kCommonAux, 1, state.commonAux);
+            change(state.gcc, kAux, 1, state.aux);
+            if (!setAuxSource(state.auxConfig)) printf("TB710FU OTG: USB3 AUX restore timeout\n");
+            change(state.domain, kCommonReset, 1, state.commonReset);
+        }
         change(state.domain, kPhyReset, 1, state.phyReset);
         if (!(state.pipe & 0x80000000u)) change(state.gcc, kPipe, 1, state.pipe);
         IODelay(10);
-        printf("TB710FU OTG: USB3 stopped pipe=%08x\n", read(state.gcc, kPipe));
+        printf("TB710FU OTG: USB3 stopped pipe=%08x dpLive=%u\n", read(state.gcc, kPipe), dpLive ? 1u : 0u);
     }
-    if (state.domainChanged) change(state.domain, kPower, 1u | (1u << 11), state.power);
+    if (state.domainChanged && !dpLive) change(state.domain, kPower, 1u | (1u << 11), state.power);
     unmapMmio(state.phy);
     unmapMmio(state.domain);
     unmapMmio(state.gcc);
-    if (state.rail && !tb710fu_cdc_usb3_supply(0)) printf("TB710FU OTG: USB3 supply release failed\n");
+    if (state.rail) comboSupplyAndRefClkRelease(kComboUserUsb3);
     state = {};
 }
 
@@ -158,7 +164,7 @@ static bool fail(const char *stage)
 static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false)
 {
     if (state.ready) return true;
-    if (!tb710fu_cdc_usb3_supply || !orientation(state.reverse)) return fail("orientation");
+    if (!orientation(state.reverse)) return fail("orientation");
     if (invertPolarity) state.reverse = !state.reverse;
     if (!mapMmio(state.gcc, kGccUsb, 0x1000) || !mapMmio(state.domain, kGccPhy, 0x1000) ||
         !mapMmio(state.phy, kQmpBase, 0x3000)) return fail("map");
@@ -178,8 +184,9 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
     const bool inheritedAux = ((state.aux | state.commonAux) & 1u) != 0;
     const bool pipeRunning = (state.pipe & 0x80000001u) == 1u;
     if (pipeRunning || (inheritedAux && (state.auxConfig & 0x700u))) return fail("clock ownership");
-    if (!tb710fu_cdc_usb3_supply(1)) return fail("ldog3");
+    if (!comboSupplyAndRefClkRetain(kComboUserUsb3)) return fail("ldog3+clkref");
     state.rail = true;
+    const bool dpLive = comboHasActiveUser(kComboUserDp);
     state.domainChanged = true;
     change(state.domain, kPower, 1u, 0);
     if (!waitBits(state.domain, kPowerStatus, kPowerUpComplete, kPowerUpComplete, 200, 10))
@@ -188,9 +195,9 @@ static bool start(volatile uint32_t *qs, bool invertPolarity, bool combo = false
     state.clocksChanged = true;
     if (state.pipe & 1u) change(state.gcc, kPipe, 1, 0);
     change(state.domain, kPhyReset, 1, 1);
-    change(state.domain, kCommonReset, 1, 1);
+    if (!dpLive) change(state.domain, kCommonReset, 1, 1);
     IODelay(10);
-    change(state.domain, kCommonReset, 1, 0);
+    if (!dpLive) change(state.domain, kCommonReset, 1, 0);
     change(state.domain, kPhyReset, 1, 0);
     if (!inheritedAux && !setAuxSource(1)) return fail("AUX source");
     change(state.gcc, kAux, 1, 1);

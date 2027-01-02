@@ -311,26 +311,40 @@ static bool configure(bool reverse, bool enableDp, bool enableUsb) {
         return false;
     }
 
-    /* Match mainline wcd939x_usbss_set(): disable all mux switches, clear selects */
-    if ((rc = updateBits(kRegSwEnable, kSwEnAllMux, 0u)) != 0 ||
-        (rc = updateBits(kRegSwSelect0, kSel0AllClear, 0u)) != 0 ||
+    if (gWcd.usbEnabled == enableUsb && gWcd.auxEnabled == enableDp &&
+        (!enableDp || gWcd.reverse == reverse)) {
+        return true;
+    }
+
+    /* Keep live USB2 D+/D- switches closed and glitch-free when toggling DP AUX SBU1/SBU2
+     * during active USB2 Hub / U-disk enumeration on Type-C multiport docks. */
+    const bool keepLiveUsb = gWcd.usbEnabled && enableUsb;
+    const uint8_t swClearMask = keepLiveUsb
+        ? static_cast<uint8_t>(kSwEnAllMux & ~(kSwEnDnl | kSwEnDpr))
+        : kSwEnAllMux;
+    const uint8_t sel0ClearMask = keepLiveUsb
+        ? static_cast<uint8_t>(kSel0AllClear & ~(kSel0DnlMask | kSel0DprMask))
+        : kSel0AllClear;
+
+    if ((rc = updateBits(kRegSwEnable, swClearMask, 0u)) != 0 ||
+        (rc = updateBits(kRegSwSelect0, sel0ClearMask, 0u)) != 0 ||
         (rc = updateBits(kRegSwSelect1, 0x01u, 0u)) != 0 ||
         (rc = updateBits(kRegMg1Bias, kBiasDynBst, kBiasDynBst)) != 0 ||
         (rc = updateBits(kRegMg2Bias, kBiasDynBst, kBiasDynBst)) != 0 ||
-        (rc = updateBits(kRegEq1, kEqEn, 0u)) != 0 ||
-        (rc = updateBits(kRegFsmStart, kFsmAudioTrig, kFsmAudioTrig)) != 0) {
+        (!keepLiveUsb && (rc = updateBits(kRegEq1, kEqEn, 0u)) != 0) ||
+        (!keepLiveUsb && (rc = updateBits(kRegFsmStart, kFsmAudioTrig, kFsmAudioTrig)) != 0)) {
         gWcd.lastRc = rc;
         printf("TB710FU WCD939x: reset mux failed rc=%d err=%x\n", rc, gWcd.lastErrStatus);
         return false;
     }
-    IODelay(50);
+    if (!keepLiveUsb) IODelay(50);
 
     if ((rc = updateBits(kRegUsbSsCntl, kUsbSsModeMask, kUsbSsModeUsb)) != 0) {
         gWcd.lastRc = rc;
         return false;
     }
 
-    if (enableUsb) {
+    if (enableUsb && !keepLiveUsb) {
         if ((rc = updateBits(kRegEq1, kEqEn, kEqEn)) != 0 ||
             (rc = updateBits(kRegSwSelect0, kSel0DnlMask | kSel0DprMask,
                              kSel0DnlDn | kSel0DprDp)) != 0 ||
